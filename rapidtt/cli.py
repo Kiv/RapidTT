@@ -48,7 +48,7 @@ for d in "$root"/dev/tenstorrent/*; do
         "$(cat "$s/tt_card_type" 2>/dev/null)" "$(cat "$s/device/iommu_group/type" 2>/dev/null)"
     [ -r "$d" ] && [ -w "$d" ] || echo "closed|$n"
 done
-sed -n -e 's/^MemTotal: *\([0-9]*\) kB.*/total|\1/p' -e 's/^MemAvailable: *\([0-9]*\) kB.*/ram|\1/p' "$root/proc/meminfo"
+sed -n -e 's/^MemTotal: *\([0-9]*\) kB.*/total|\1/p' -e 's/^MemAvailable: *\([0-9]*\) kB.*/ram|\1/p' -e 's/^CmaFree: *\([0-9]*\) kB.*/cma|\1/p' "$root/proc/meminfo"
 command -v tt-smi >/dev/null && echo tt-smi || :
 '''
 # What still runs in the directory of a rank: it gets SECONDS to end, then SIGTERM, then SIGKILL. Says who did not end by itself.
@@ -106,6 +106,7 @@ def probe(host, root=''):
     if done.returncode:
         die(f'cannot enter {host}: {done.stderr.decode(errors="replace").strip()[-300:]}\n  ssh {host} true    has to work without a question')
     seen = dict(cards=[], pcie={}, types={}, iommu={}, closed=[], ram_gib=0, total_gib=0, tt_smi=False)
+    ram_kb = cma_kb = 0
     for line in done.stdout.decode(errors='replace').splitlines():
         kind, *rest = line.split('|')
         if kind == 'card':
@@ -118,11 +119,14 @@ def probe(host, root=''):
         elif kind == 'closed':
             seen['closed'].append(int(rest[0]))
         elif kind == 'ram':
-            seen['ram_gib'] = int(rest[0]) >> 20
+            ram_kb = int(rest[0])
+        elif kind == 'cma':
+            cma_kb = int(rest[0])
         elif kind == 'total':
             seen['total_gib'] = int(rest[0]) >> 20
         elif kind == 'tt-smi':
             seen['tt_smi'] = True
+    seen['ram_gib'] = max(0, ram_kb - cma_kb) >> 20
     seen['cards'].sort()
     return seen
 

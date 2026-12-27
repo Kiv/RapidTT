@@ -61,6 +61,13 @@ class Looking(Folder):
         # Two hosts: what the weaker one has.
         self.assertEqual(cli.hardware([found, seen(2, 60)]), dict(cards=2, pcie=[[5, 16], [4, 4]], gddr_gib=32, ram_gib=60))
 
+    def test_probe_excludes_cma_free(self):
+        pretend(self.root, {0: ('16.0', 4)}, ram_gib=228)
+        meminfo = self.root/'proc/meminfo'
+        meminfo.write_text(meminfo.read_text() + f'CmaFree:        {18 << 20} kB\n')
+        found = cli.probe('localhost', str(self.root))
+        self.assertEqual(found['ram_gib'], 210)
+
     def test_the_file_and_what_is_seen(self):
         home = self.root
         look = lambda host: seen(2, 120)

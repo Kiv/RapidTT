@@ -67,6 +67,20 @@ class CalibrationTests(unittest.TestCase):
                   redirect_stderr(io.StringIO())):
                 self.assertEqual(serve_worker._offload(asked, link, on_nn), want)
 
+    def test_host_free_excludes_cma_free(self):
+        meminfo = f'MemTotal:       {249 << 20} kB\nMemAvailable:   {228 << 20} kB\nCmaFree:        {18 << 20} kB\n'
+        real_read_text = Path.read_text
+
+        def fake_read_text(self, *args, **kwargs):
+            if str(self) == '/proc/meminfo':
+                return meminfo
+            if str(self) == '/sys/fs/cgroup/memory.max':
+                return 'max\n'
+            return real_read_text(self, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', fake_read_text):
+            self.assertEqual(placement.host_free(), 210 << 30)
+
 
 if __name__ == '__main__':
     unittest.main()

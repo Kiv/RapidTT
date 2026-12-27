@@ -62,13 +62,16 @@ def host_taken():
 
 
 def host_free():
-    """Bytes that a host can give to this process."""
+    """Bytes that a host can give to this process, excluding CMA (unusable for longterm DMA pins)."""
     available = os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
     try:
+        cma_free = 0
         for line in Path('/proc/meminfo').read_text().splitlines():
             if line.startswith('MemAvailable:'):
                 available = int(line.split()[1]) * 1024
-                break
+            elif line.startswith('CmaFree:'):
+                cma_free = int(line.split()[1]) * 1024
+        available = max(0, available - cma_free)
         group = Path('/sys/fs/cgroup')
         limit = (group/'memory.max').read_text().strip()
         if limit != 'max':
