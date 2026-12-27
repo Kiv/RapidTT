@@ -14,8 +14,7 @@ void kernel_main() {
     const auto position = nn::words(get_common_arg_val<uint32_t>(1))+4+most;
     uint32_t live = 0;
     for (uint32_t r = 0; r < most; ++r) live += position[r] != none;
-    noc_async_read_one_packet(nn::aside(0, box+carry::posted), post+carry::post_bytes, 16);
-    noc_async_read_barrier();
+    const uint32_t n = carry::wait_slot(box, post+carry::post_bytes, false);
     nn::until(nn::words(arrived), live+NN_SHARED);
     invalidate_l1_cache();
     const auto choices = nn::words(get_write_ptr(cb_choices));
@@ -29,7 +28,6 @@ void kernel_main() {
             named[e/32] |= bit;
             name[names++] = e;
         }
-    const uint32_t n = nn::words(post+carry::post_bytes)[0];            // of the posts so far. They have places enough: the router of a layer waits until all are taken
     nn::words(post)[0] = get_common_arg_val<uint32_t>(8) | carry::GUESS;
     nn::words(post)[1] = names;
     nn::settle(post+4);                                 // behind the names

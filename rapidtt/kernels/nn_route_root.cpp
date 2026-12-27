@@ -27,14 +27,10 @@ void kernel_main() {
     for (uint32_t r = 0; r < most; ++r) live += position[r] != none;
     // While the others compute: where the experts are, and zeros for the whole table.
 #if NN_CARRY
-    // Those that carry may still change where an expert is, after the post before this one.
+    // Those that carry may still change where an expert is, after the post before this one. Wait for core 0 to finish
+    // all prior posts and for every carrier core to have freed slot n%SLOTS.
     const uint32_t box = get_common_arg_val<uint32_t>(7), post = get_write_ptr(cb_post);
-    const auto said = nn::words(post+carry::post_bytes);
-    do {
-        noc_async_read_one_packet(nn::aside(0, box+carry::posted), post+carry::post_bytes, 16);
-        noc_async_read_barrier();
-        invalidate_l1_cache();
-    } while (said[0] != said[3]);
+    carry::wait_slot(box, post+carry::post_bytes, true);
 #endif
     noc_async_read(nn::page(places, NN_PLACES, 0), place, NN_PLACES);
     for (uint32_t at = 0; at < (4+longest*wide)*4; at += MEM_ZEROS_SIZE) {

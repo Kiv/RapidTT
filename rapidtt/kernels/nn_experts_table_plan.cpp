@@ -17,10 +17,8 @@ inline uint32_t arg(uint32_t i) { return get_common_arg_val<uint32_t>(i); }
 // post: a free page of 64 bytes. Returns the number of the post.
 inline uint32_t summon(uint32_t places, uint32_t post) {
     const uint32_t box = arg(BOX);
-    noc_async_read_one_packet(nn::aside(0, box+carry::posted), post, 16);
-    noc_async_read_barrier();
-    invalidate_l1_cache();
-    const uint32_t n = nn::words(post)[0], x[4] = {arg(LAYER) | carry::CHUNK, arg(PLACES), NN_ROWS-part+nn::words(arg(ROWS))[0], arg(COUNTS)};
+    const uint32_t n = carry::wait_slot(box, post, false);
+    const uint32_t x[4] = {arg(LAYER) | carry::CHUNK, arg(PLACES), NN_ROWS-part+nn::words(arg(ROWS))[0], arg(COUNTS)};
     for (uint32_t i = 0; i < 4; ++i) nn::words(post)[i] = x[i];
     nn::settle(post+12);
     for (uint32_t k = 0; k < carry::USED; ++k) noc_async_write_one_packet(post, nn::aside(k, box+n%carry::SLOTS*carry::post_bytes), 64);

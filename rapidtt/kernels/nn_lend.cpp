@@ -20,20 +20,14 @@ void kernel_main() {
     if (!me) {
         const uint32_t box = arg(0);
         const auto said = nn::words(buffer);
-        const auto ask = [&] {
-            noc_async_read_one_packet(nn::aside(0, box+carry::posted), buffer, 16);
-            noc_async_read_barrier();
-            invalidate_l1_cache();
-        };
-        ask();
-        const uint32_t n = said[0];
-        said[4] = carry::LEND, said[5] = arg(1);
-        nn::settle(buffer+20);
-        for (uint32_t k = 0; k < carry::USED; ++k) noc_async_write_one_packet(buffer+16, nn::aside(k, box+n%carry::SLOTS*carry::post_bytes), 16);
+        const uint32_t n = carry::wait_slot(box, buffer, false);
+        said[16] = carry::LEND, said[17] = arg(1);
+        nn::settle(buffer+68);
+        for (uint32_t k = 0; k < carry::USED; ++k) noc_async_write_one_packet(buffer+64, nn::aside(k, box+n%carry::SLOTS*carry::post_bytes), 16);
         noc_async_write_barrier();
         for (uint32_t k = 0; k < carry::USED; ++k) noc_semaphore_inc(nn::aside(k, box+carry::posted), 1);
         noc_async_atomic_barrier();
-        do ask(); while (said[3] != n+1);
+        carry::wait_done(box, buffer, n+1);
         *nn::words(go) = 1;
         nn::settle(go);
         mcast::flag(go, nn::over(0, NN_ALL-1, go), NN_ALL-1);

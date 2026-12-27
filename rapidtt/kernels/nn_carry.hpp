@@ -51,4 +51,37 @@ constexpr uint32_t news = 16*NN_POST;                  // bytes behind `late`
 constexpr uint32_t head = 8;                            // bytes of a post before its experts, 16 bits for each: the layer, and how many
 constexpr uint32_t post_bytes = (head+2*NN_POST+63)/64*64;      // NN_POST: experts of a table at most
 constexpr uint32_t posted = SLOTS*post_bytes, box_bytes = posted+64;
+
+#if defined(NN_ASIDE_X) && (defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC))
+// Wait until slot n%SLOTS is free on every carrier core (and, when wait_core0 is true, until core 0 has finished all
+// prior posts so its GDDR updates have landed). scratch: at least 16*USED bytes (64 bytes). Returns n and leaves core 0's
+// posted[0..3] at scratch.
+inline uint32_t wait_slot(uint32_t box, uint32_t scratch, bool wait_core0 = false) {
+    static_assert(USED <= 4);
+    const auto said = nn::words(scratch);
+    for (;;) {
+        for (uint32_t k = 0; k < USED; ++k) noc_async_read_one_packet(nn::aside(k, box+posted), scratch+16*k, 16);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t n = said[0];
+        bool ok = !wait_core0 || said[3] == n;
+        for (uint32_t k = 0; ok && k < USED; ++k) ok &= static_cast<int32_t>(n-said[4*k+3]) < static_cast<int32_t>(SLOTS);
+        if (ok) return n;
+    }
+}
+
+// Wait until every carrier core has completed post `target` (posted[3] == target).
+inline void wait_done(uint32_t box, uint32_t scratch, uint32_t target) {
+    static_assert(USED <= 4);
+    const auto said = nn::words(scratch);
+    for (;;) {
+        for (uint32_t k = 0; k < USED; ++k) noc_async_read_one_packet(nn::aside(k, box+posted), scratch+16*k, 16);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        bool ok = true;
+        for (uint32_t k = 0; k < USED; ++k) ok &= said[4*k+3] == target;
+        if (ok) return;
+    }
+}
+#endif
 }  // namespace carry
