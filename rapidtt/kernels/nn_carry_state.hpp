@@ -148,7 +148,7 @@ struct State {
         return until == CALM ? calm() : until == PICTURES ? !pictures : until >= pages;
     }
     bool free(uint32_t place) const { return !((of_step[place/32] | of_chunk[place/32]) >> place%32 & 1) && open(place); }
-    bool beside(uint32_t id) const { return where[id] >= RING && where[id] != FAR; }        // Is he on the slow card?
+    bool beside(uint32_t id) const { return where[id] >= RING && where[id] < HERE; }        // Is he on the slow card?
     int32_t count(uint32_t id) const { return static_cast<int32_t>(key[id]-time); }
 
     // He is used now, as if 2^(more/OCTAVE) steps did it.

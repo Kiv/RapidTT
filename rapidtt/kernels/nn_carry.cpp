@@ -64,7 +64,9 @@ struct Jobs {
         }
 #else
         const uint32_t row[4] = {j[1], j[2], NOC_XY_ENCODING(PCIE_NOC_X, PCIE_NOC_Y), banks*whole};
-        weight_read<Channel>(row, offset, to, p.size);
+        if (!weight_read<Channel>(row, offset, to, p.size)) {
+            for (;;) {}
+        }
 #endif
     }
     uint32_t bank(uint32_t job, uint32_t r) const { return list[4*(job%ring)] == NONE ? NONE : r%banks; }
@@ -169,7 +171,7 @@ struct Carrier : Places {
 
     // Nobody wants what comes to this place any more, if it does not come from somewhere else.
     void give_up(uint32_t place, uint32_t id) {
-        if (mine(place) && jobs-due[place] < ring) job[4*((due[place]-1)%ring)] = NONE;          // the job is still in the list
+        if (mine(place) && due[place] && jobs-due[place] < ring) job[4*((due[place]-1)%ring)] = NONE;          // the job is still in the list
         if (id != NOBODY) tell_routers(id);
     }
 
@@ -266,6 +268,9 @@ struct Carrier : Places {
             const bool new_here = place == FAR;
             if (new_here) {
                 place = NN_SLOW && layer < TURNS && slowly(missing++) ? find_seat(id) : find(id);
+                if (place == RING || place >= PLACES) {
+                    for (;;) {}
+                }
                 bring(id, place);
                 use(of_step, place);
                 copy();                                 // it takes a while to find a place for each of them
@@ -342,6 +347,9 @@ struct Carrier : Places {
             if (!n) break;
             if (where[id] != FAR) continue;
             const uint32_t place = unseats[e/32] >> e%32 & 1 ? find_seat(id) : find_for_chunk(n*often >= rows, id);
+            if (place == RING || place >= PLACES) {
+                for (;;) {}
+            }
             bring(id, place);
             use(of_chunk, place);
             answer(e, place);

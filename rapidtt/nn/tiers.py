@@ -562,6 +562,10 @@ class Homes:
         # The places of a kind stand together, and the last ones, those of chunks, are nobody else's
         self.spots.sort(key=lambda spot: (spot[0], spot[2] == ALWAYS)), self.seats.sort(key=lambda seat: seat[0])
         ring, seats, kinds = len(self.spots), len(self.seats), len(self.rooms)
+        if ring-self.spare <= self.most:
+            raise ValueError(f'{ring-self.spare} ring places after _fit() must exceed max step post {self.most}')
+        if self.near % 64 or self.unit % 64:
+            raise ValueError(f'expert DMA unit bytes (near={self.near}, unit={self.unit}) must be 64-byte aligned')
         if self.spare and sum(till == ALWAYS for *_, till in self.spots) < experts:
             raise ValueError(f'{ring} places for the {experts} experts of a layer: a chunk can take all of them')
         if any(kind+1 != kinds or till != ALWAYS for kind, _, till in self.spots[ring-self.spare:]):
