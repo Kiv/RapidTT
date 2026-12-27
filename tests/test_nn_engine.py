@@ -485,6 +485,33 @@ class Driven(unittest.TestCase):
         self.assertTrue(sum(d['accepted'] for d in done.values()), 'no draft was accepted')
         ranks.shutdown(2)
 
+    def test_draft_ahead_respects_page_boundary(self):
+        """draft_multi_ahead must not run past a slot's allocated KV pages at a 4096-token boundary."""
+        e = engine(slots=2, pool=4*4096)
+        d = Driver(e, e.link, max_batch=2, dspark_multi=True, lookahead=3, chunked_prefill=Chunks(e))
+        orig_ahead, calls = e.draft_multi_ahead, 0
+
+        def checked_ahead(entries, depth):
+            nonlocal calls
+            calls += 1
+            for slot, pos, _ in entries:
+                have = len(e.paged_kv.pages_of(slot))
+                need = e.paged_kv.needed_pages(pos+1+depth)
+                self.assertLessEqual(need, have, f'draft_multi_ahead past allocated KV pages: slot={slot} pos={pos} depth={depth} have={have}')
+            return orig_ahead(entries, depth)
+
+        with patch.object(e, 'draft_multi_ahead', checked_ahead):
+            for seed in range(10):
+                prompt = text(random.Random(seed), 4085+seed % 8)
+                header = dict(op='generate', id=f'r-{seed}', max_tokens=24, mode='greedy', sampling={'temperature': 0})
+                d.admit([(header, prompt, None)])
+                for _ in range(40):
+                    d.tick()
+                    if not d.reqs and not d.backlog:
+                        break
+        self.assertGreater(calls, 0, 'draft_multi_ahead never ran')
+        e.close()
+
 
 @unittest.skipUnless(os.environ.get('RAPIDTT_TTNN'), 'cards')
 class OnCards(unittest.TestCase):

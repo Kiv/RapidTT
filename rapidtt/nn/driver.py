@@ -402,10 +402,11 @@ class Driver(BatchDriver):
             copies = self._copies(ends)
             others = [l for l in ends if l not in copies]
             if self.later and others:
-                self.asked, self.drafting = (self._drafting(others)[0], self.later), time.monotonic()
-                self.model.draft_multi_ahead(*self.asked)
-                if getattr(self.model.net, 'ngrams', None):   # the first row of each is known before its drafts
-                    self.model.net.table.ahead_of((l.seq.tokens, l.generated[-1]) for l in others)
+                if self._have_pages({l: range(1+self.later) for l in others}):
+                    self.asked, self.drafting = (self._drafting(others)[0], self.later), time.monotonic()
+                    self.model.draft_multi_ahead(*self.asked)
+                    if getattr(self.model.net, 'ngrams', None):   # the first row of each is known before its drafts
+                        self.model.net.table.ahead_of((l.seq.tokens, l.generated[-1]) for l in others)
             else:               # nobody waits for the draft model: the next step can begin
                 rows = self._worth(ends, (), self.micro, copies)[1] if copies else {}
                 drafts = {l: draft[:rows[l]] for l, draft in copies.items() if rows[l]}

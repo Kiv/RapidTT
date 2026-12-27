@@ -34,9 +34,20 @@ Where the speedups come from:
   sparse experts straight into the final pinned host DMA layout, cutting host weight-load time by
   29% with byte-identical output (`tests/test_qb2_dma.py`).
 
-Known open issue: on long multi-request HTTP runs, Trial 1 `code` hit a non-fatal NaN-logit abort
-at 4,115 total tokens (crossing the 4,096-token KV page boundary while 60 of 64 KV pages were lent
-to the expert cache) and repeated temperature-0 HTTP generations can still diverge across requests.
+- **Guard `draft_multi_ahead` at KV page boundaries** (`rapidtt/nn/driver.py`,
+  `tests/test_nn_engine.py`): `Driver._finish()` previously launched `draft_multi_ahead` without
+  checking `_have_pages()`, allowing Mistral 5 Flash's paged draft block to index
+  `INVALID_PAGE` (`0xffffffff`) at 4,096-token KV page boundaries and write out-of-bounds into the
+  adjacent lent expert-cache page (causing a non-fatal NaN-logit abort at 4,115 tokens on Trial 1
+  `code`).
+
+Note on temperature-0 HTTP determinism: `Driver._learn()` updates its per-row expert-fetch
+overhead estimate (`self.dear`) from live wall-clock step timings and carries server-wide draft
+acceptance (`self.drafted`) into new requests, which can shift the chosen speculative draft depth
+across requests (1-ULP BF16 differences across step widths can flip near-tie greedy tokens). Once
+`self.dear` settles on repeated solo runs, temperature-0 outputs are bit-identical; if strict solo
+determinism is needed later, either pass `--no-dspark` or pin `dear`/initial `(right, wrong)` in
+`Driver._worth()` (concurrent `batch > 1` remains non-batch-invariant).
 
 ## The machine
 
