@@ -36,7 +36,10 @@ class Turns:
         where, begun = np.flatnonzero(ids >= FIRST), None
         while len(where):
             i = where[0]                # here an image begins
-            base = int(self.bases[np.searchsorted(self.bases, ids[i], 'right')-1])
+            pos = int(np.searchsorted(self.bases, ids[i], 'right'))-1
+            if pos < 0:
+                raise ValueError(f'image token {int(ids[i])} precedes all registered image bases')
+            base = int(self.bases[pos])
             down, right = self.cells[base]
             row, column = np.divmod(ids[i:i+down*right]-base, right)
             here = slice(i, i+len(row))

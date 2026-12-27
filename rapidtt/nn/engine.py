@@ -783,6 +783,8 @@ class StepEngine(Engine):
     def draft_multi(self, entries, depth):
         asked = list(map(tuple, entries)), depth
         ahead, self.ahead = self.ahead, None
+        if ahead and ahead[1] != asked and not self.failed:
+            self.programs[ahead[0]].read()
         key = ahead[0] if ahead and ahead[1] == asked else self._draft(*asked)
         if key is None:
             return None
@@ -790,6 +792,7 @@ class StepEngine(Engine):
         return [tokens[:depth] for tokens in self.net.chosen(found, [token for _, _, token in entries], key[2])]
 
     def draft_multi_ahead(self, entries, depth):
+        self.discard_drafts()
         asked = list(map(tuple, entries)), depth
         key = self._draft(*asked)
         self.ahead = None if key is None else (key, asked)
@@ -806,7 +809,10 @@ class StepEngine(Engine):
         return self.ahead is not None
 
     def discard_drafts(self):
-        self.ahead = None
+        if self.ahead is not None:
+            key, self.ahead = self.ahead[0], None
+            if not self.failed:
+                self.programs[key].read()
 
     # ---- the end, and logs ---------------------------------------------------------------------------------------------
     @property

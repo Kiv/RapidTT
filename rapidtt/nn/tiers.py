@@ -465,11 +465,14 @@ class Homes:
 
     def borrow(self, planes, pages):
         """Experts get places in the KV, too. planes: its tensors, which all have `pages` pages of it, one behind the other. All of the places are closed until lend()."""
-        self.pages_of_kv, self.grain = pages, -(-pages//(PICTURES-1))
+        self.kv_pages = self.pages_of_kv = pages
+        self.grain = -(-pages//(PICTURES-1))
         for x in planes:
             rows, size = x.buffer_num_pages()//pages, x.buffer_aligned_page_size()
             if rows % BANKS:
                 raise ValueError(f'a page of the KV has {rows} pages of the memory')
+            if (rows//BANKS*size) % 64:
+                raise ValueError(f'per-bank KV page bytes ({rows//BANKS*size}) must be a multiple of 64')
             self.kv.append((x.buffer_address(), rows//BANKS*size))
         self._cut([(address, pages*page, page) for address, page in self.kv])
 
@@ -586,10 +589,12 @@ class Homes:
         in the others. If it has more of them than before these are 0."""
         if pictures is None:
             pictures = self.pictures
-        if pictures == self.pictures and (not self.kv or count == self.pages_of_kv):
+        granules = -(-count//self.grain) if self.kv else 0
+        covered = min(self.kv_pages, granules*self.grain) if self.kv else count
+        if pictures == self.pictures and (not self.kv or covered == self.pages_of_kv):
             return
-        pages = -(-count//self.grain) | (pictures << 8)
-        common = [self.box, pages, self.pages_of_kv, max(0, count-self.pages_of_kv), *(v for part in self.kv for v in part)]
+        pages = granules | (pictures << 8)
+        common = [self.box, pages, self.pages_of_kv, max(0, covered-self.pages_of_kv), *(v for part in self.kv for v in part)]
 
         def build(common):
             p = Launch(self.cards)
@@ -598,7 +603,7 @@ class Homes:
             p.move('nn_lend', p.all, common=common, all=len(p.all), post=self.most, aside_x=self.x, aside_y=self.y)
             return p
         self.programs.run('lend', [common], build, self.where, self.where)
-        self.pages_of_kv, self.pictures = count, pictures
+        self.pages_of_kv, self.pictures = covered, pictures
 
     def _restore(self, first, end):
         p = Launch(self.cards)
