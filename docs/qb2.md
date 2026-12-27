@@ -1,7 +1,42 @@
 # QuietBox 2
 
-What this fork of [RapidTT](https://github.com/Drednauts-Engineering/RapidTT) is for, and what it
-changes over upstream `b942b19`.
+What this fork of [RapidTT](https://github.com/Drednauts-Engineering/RapidTT) is for, what it
+changes over upstream `b942b19`, and what it measures on a single QuietBox 2 running Mistral 5
+Flash *standard* (`often4`, 4× Blackhole P300C, 256 GB host RAM).
+
+## Measured wins on QuietBox 2
+
+Upstream RapidTT targets two-host `2x2` deployments and does not ship a single-host `1x4` weight
+joiner or QuietBox 2 tuning. Compared against the same joined `often4` set on `b942b19`:
+
+| Metric | Upstream `b942b19` (joined `often4`) | This fork (`qbox`) | Delta |
+|---|---:|---:|---:|
+| Warm weight load (`loaded in`) | 137.5 s *(DMA 109 s/card)* | **97.3 s** *(DMA 77 s/card)* | **−29%** (−40 s) |
+| Warm server ready (kernel cache hot) | 162.2 s | **133.1 s** | **−18%** (−29 s) |
+| HTTP decode — `code` (temp 0) | 74.3–76.3 tok/s · TTFT 1.00 s | **95.7 tok/s · TTFT 0.60 s** | **+28.9% tps · −40% TTFT** |
+| HTTP decode — `Japanese` (temp 0) | 102.4–116.8 tok/s · TTFT 0.79 s | **123.8 tok/s · TTFT 0.50 s** | **+6.1% tps · −37% TTFT** |
+| HTTP decode — 2-prompt mean | 95.5 tok/s *(T0)* / 92.4 *(2-trial)* | **109.8 tok/s** *(T0)* | **+14.9% / +18.8%** |
+| Fixed-history verify — width 1 | 52.5 rows/s (19.0 ms · 244 MB/row) | **69.1 rows/s (14.5 ms · 92 MB/row)** | **+31.6%** (−62% PCIe) |
+| Fixed-history verify — width 4 | 122.2 rows/s (32.7 ms · 105 MB/row) | **162.6 rows/s (24.6 ms · 42 MB/row)** | **+33.1%** (−60% PCIe) |
+| Fixed-history verify — width 8 | 160.1 rows/s (50.0 ms · 82 MB/row) | **230.0 rows/s (34.8 ms · 21 MB/row)** | **+43.6%** (−75% PCIe) |
+| Fixed-history verify — width 32 | 196.6 rows/s (162.7 ms · 78 MB/row) | **323.7 rows/s (98.8 ms · 17 MB/row)** | **+64.6%** (−78% PCIe) |
+| Prefill — 2,048 tokens | 844 tok/s | **1,308 tok/s** | **+55.0%** |
+| Prefill — 4,096 tokens | 1,450 tok/s | **2,197 tok/s** | **+51.4%** |
+| Prefill — 8,192 tokens | 2,509 tok/s | **3,529 tok/s** | **+40.6%** |
+
+Where the speedups come from:
+- **Proportional expert cache sizing & 4-way host read accounting** (`rapidtt/nn/tiers.py`,
+  `rapidtt/nets/mistral5.py`): recovers ~16 GB of wasted GDDR (upstream over-allocated 2,406 slots
+  for 1,639 smallest-class experts while starving the largest class at 4,820 of 12,443) and stops
+  over-reserving ~1.5 GB/chip of chunk scratch on single-host 4-card layouts. All four
+  fixed-history step widths produce identical token hashes to baseline.
+- **Direct bank-major MXFP4 host DMA packing** (`native/live.cpp`, `rapidtt/nn/moe.py`): writes
+  sparse experts straight into the final pinned host DMA layout, cutting host weight-load time by
+  29% with byte-identical output (`tests/test_qb2_dma.py`).
+
+Known open issue: on long multi-request HTTP runs, Trial 1 `code` hit a non-fatal NaN-logit abort
+at 4,115 total tokens (crossing the 4,096-token KV page boundary while 60 of 64 KV pages were lent
+to the expert cache) and repeated temperature-0 HTTP generations can still diverge across requests.
 
 ## The machine
 
