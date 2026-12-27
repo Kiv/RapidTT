@@ -437,7 +437,8 @@ class Mistral5(Net):
         if self.brought is None:
             self.brought = 0 if large else 140 << 10
         # Where the experts do not fit, all that a step hardly needs makes room for them, if the RAM has some
-        self.image_ram = tiers.ram_left(weights, self.experts(), cards.hosts)-weights.size('embed')*cards.per_host//cards.n if large else 0
+        readers = tiers.reader_parts(weights, cards.hosts, cards.per_host) if large else cards.hosts
+        self.image_ram = tiers.ram_left(weights, self.experts(), cards.hosts, readers)-weights.size('embed')*cards.per_host//cards.n if large else 0
         self.embed = Embed(cards, weights, divided=True, ram=self.image_ram > 0)
         if self.block and Turned.of(weights):                # then the head has the words of the drafts on the cores that have them in L1, and so has its copy
             self.order = Order.of(cards, m.vocab, weights.shape('draft.head')[1])
@@ -488,7 +489,7 @@ class Mistral5(Net):
         images = 2*given*sum(n for n in self.chunks if n not in self.tables)               # the same for the others: the engine makes their tables later
         reserve, shape = state.missing()+state.spare+ENGINE+images+few*large, chosen[0].shape
         if self.chunks:
-            slices = moe.chunk_room(shape, [weights.format(chosen[0].name+'.down')], max(1, shape.inner//32//shape.columns//cards.hosts), moe.blocks(cards)).slices
+            slices = moe.chunk_room(shape, [weights.format(chosen[0].name+'.down')], max(1, shape.inner//32//shape.columns//readers), moe.blocks(cards)).slices
             reserve += 2*shape.io*shape.chosen*slices*max(self.chunks)      # chunks of all sizes use the same memory
         self.homes = tiers.homes(cards, weights, [(c.name, c.shape) for c in chosen], self.usage, reserve=reserve, chunks=bool(self.chunks))
         for c in chosen:

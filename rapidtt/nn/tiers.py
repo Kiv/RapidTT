@@ -63,9 +63,19 @@ KINDS = 14                          # sizes of places at most, if experts have f
                                     # bytes come, with twice as many 2 to 3 % fewer (computed for Mistral 5 Flash)
 
 
+def popularity(used):
+    """Stable order, including zero counts in a uint32/uint64 trace."""
+    flat = np.asarray(used).ravel()
+    if flat.dtype.kind not in 'uif' or not np.isfinite(flat).all() or (flat < 0).any():
+        raise ValueError('expert usage must be finite nonnegative numbers')
+    # Negation in unsigned arithmetic puts zero first. Avoid conversion to
+    # floating point too, since that can collapse distinct uint64 counters.
+    return np.argsort(~flat if flat.dtype.kind == 'u' else -flat, kind='stable')
+
+
 def plan(used, room):
     """used: how often a workload chose every expert [layers, experts]. The `room` most used ones, as a list for every layer."""
-    best = np.argsort(-used.ravel(), kind='stable')[:room]
+    best = popularity(used)[:room]
     stay = np.zeros(used.size, bool)
     stay[best] = True
     return [np.flatnonzero(row).tolist() for row in stay.reshape(used.shape)]
@@ -139,7 +149,7 @@ class Sizes:
         if other := next((n for n in formats if formats[n] != formats[name]), None):        # everybody can come to any place, and the cores have one program for all
             raise ValueError(f'{other} has up and down in {" and ".join(formats[other])}, and {name} in {" and ".join(formats[name])}: all experts have to be alike')
         self.names, self.live, self.kinds, self.count = [n for n, _ in layers], getattr(weights, 'live', None), kinds, len(layers)*self.shape.experts
-        self.order, self.bytes = np.argsort(-used.ravel(), kind='stable'), bytes_of(self.shape, formats[name][0])      # the most used ones first
+        self.order, self.bytes = popularity(used), bytes_of(self.shape, formats[name][0])      # the most used ones first
 
     def whole(self, parts):
         """Units (moe.py) of one that has all of his inner values."""
@@ -175,9 +185,24 @@ def divide(sizes, free, least, hosts, cards):
                          f'{SPARE >> 30} are for the process)') from None
 
 
-def ram_left(weights, layers, hosts):
+def reader_parts(weights, hosts, cards):
+    """Expected partitions before the GDDR arena has been sized.
+
+    Only use the smaller four-way estimate for a joined set on a host
+    where share() prefers all four links. A split set can have one reader
+    per host even when four cards participate in the model.
+    """
+    live = getattr(weights, 'live', None)
+    if hosts == 1 and cards == 4 and live and live.shares == cards:
+        speeds = [MACHINE.from_ram(i) for i in range(cards)]
+        if min(speeds)*cards > max(speeds):
+            return cards
+    return hosts
+
+
+def ram_left(weights, layers, hosts, parts=None):
     """Bytes of the RAM of a host that nobody needs, if it has a copy of its part of all experts of `layers`, as homes() gets them."""
-    copies, _ = Sizes(weights, layers, np.zeros((len(layers), layers[0][1].experts)))(hosts)
+    copies, _ = Sizes(weights, layers, np.zeros((len(layers), layers[0][1].experts)))(parts or hosts)
     return MACHINE.ram-SPARE-int(copies.sum())//hosts
 
 
@@ -195,6 +220,27 @@ def require(weights, layers, hosts, cards, beside=0, chunks=True):
         raise ValueError(str(e).replace('They need', 'They need at least')) from None
 
 
+def proportional(rooms, units, budget):
+    """Split a budget in full units in proportion to the number of eligible experts.
+
+    With no observations a prefix of the model is a biased sample. In
+    Flash the small experts are concentrated in the first few layers.
+    After packing the hot rows and borrowing unused KV, a prefix-based
+    split can create more places than there are experts of a size.
+    """
+    totals = np.bincount(np.searchsorted(rooms, units.ravel()), minlength=len(rooms))
+    full = int(rooms @ totals)
+    if full <= budget:
+        return totals
+    places, remainders = np.divmod(totals.astype(np.int64)*budget, full)
+    left = int(budget-rooms @ places)
+    for k in np.argsort(-remainders, kind='stable'):
+        if rooms[k] <= left and places[k] < totals[k]:
+            left -= rooms[k]
+            places[k] += 1
+    return places
+
+
 def homes(cards, weights, layers, used=None, reserve=1536 << 20, chunks=False):
     """What Experts gets for `layers`, [(name, moe.Shape)], if they are loaded now, after all else: None if all of them fit on the cards.
     used: how often a workload chose every expert [layers, experts]. If it is None, usage.npy in the set of the weights says it. reserve: bytes of a card for
@@ -205,6 +251,8 @@ def homes(cards, weights, layers, used=None, reserve=1536 << 20, chunks=False):
     if used is None and (weights.folder/'usage.npy').exists():
         used = np.load(weights.folder/'usage.npy')[:len(layers)]
     used = np.zeros((len(layers), shape.experts)) if used is None else used
+    if used.shape != (len(layers), shape.experts):
+        raise ValueError(f'expert usage shape {used.shape}, expected {(len(layers), shape.experts)}')
     for kinds in True, False:
         sizes = Sizes(weights, layers, used, kinds)
         how = divide(sizes, free, least, cards.n//cards.per_host, cards.per_host)
@@ -215,6 +263,13 @@ def homes(cards, weights, layers, used=None, reserve=1536 << 20, chunks=False):
         # The ring has places like those of these. Everybody can take one of the largest kind: of those there have to be enough
         ring = sizes.order[0 if parts < cards.n else how.never:how.places]
         places = np.bincount(np.searchsorted(rooms, units.ravel()[ring]), minlength=len(rooms))
+        if len(rooms) > 1 and parts == cards.n and not how.stay and not np.any(used):
+            # The card arena stores full-size units. _prepare() reuses the
+            # same proportions for the smaller footprints with hot rows.
+            budget = free*parts//(sizes.bytes//sizes.whole(parts))
+            split = proportional(rooms, units, budget)
+            if split[-1] >= least:
+                places = split
         if places[-1] >= least:
             break
     copy, _ = sizes(parts)
