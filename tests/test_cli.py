@@ -155,6 +155,17 @@ class Arguments(unittest.TestCase):
         args, rest = cli.arguments(['python', '--home', '/i', '-m', 'unittest', '--home', 'x'])
         self.assertEqual((str(args.home), rest), ('/i', ['-m', 'unittest', '--home', 'x']))
 
+    def test_model_and_layout_of_python(self):
+        """bin/rapidtt python names the model and the layout itself; what follows the program is the program's."""
+        args, rest = cli.arguments(['python', '--model', 'mistral-5-flash:standard', '--layout', '1x4', '--machine', 'x.json', '-c', 'pass'])
+        self.assertEqual((args.model, args.layout, args.machine, rest), ('mistral-5-flash:standard', '1x4', 'x.json', ['-c', 'pass']))
+        args, rest = cli.arguments(['python', '--model=mistral-5-flash:compact', '--home', '/i', '-m', 'tools.qb2.gate', '--model', 'of.the.tool'])
+        self.assertEqual((args.model, str(args.home), rest), ('mistral-5-flash:compact', '/i', ['-m', 'tools.qb2.gate', '--model', 'of.the.tool']))
+        args, rest = cli.arguments(['python', '-c', 'pass', '--layout', '1x4'])
+        self.assertEqual((args.model, args.layout, rest), (None, None, ['-c', 'pass', '--layout', '1x4']))
+        with self.assertRaises(SystemExit):
+            cli.model_of('mistral-5-flash:mid')
+
 
 @unittest.skipUnless(shutil.which('cmake') and shutil.which('c++') and shutil.which('setsid'), 'needs cmake, c++ and setsid')
 class Levels(Folder):
@@ -246,6 +257,19 @@ level = precision.load(PRECISIONS/'mine.json', MODEL)
 for part in ('attention.q_a', 'draft.experts'):
     assert (CONFIG/level.origin(part)).is_file()
 ''')
+
+    def test_model_and_layout_of_one_run(self):
+        """--model and --layout are of the run: config/active.json of the copy says them, that of this tree does not change."""
+        path = put(self.root, 'qb2.json', json.dumps(dict(hosts=['localhost'], cards=4, pcie=[[4, 4]]*4, gddr_gib=32, ram_gib=220)))
+        check = '''from rapidtt.spec import ACTIVE, LAYOUT, MACHINE
+assert (ACTIVE['model'], ACTIVE['precision'], ACTIVE['layout'], ACTIVE['machine']) == ('mistral-5-flash', 'compact', '1x4', 'local'), ACTIVE
+assert (LAYOUT.ranks, LAYOUT.cards, MACHINE.name, MACHINE.cards, len(MACHINE.hosts)) == (1, 4, 'local', 4, 1), MACHINE
+'''
+        opts, rest = cli.arguments(['python', '--home', str(self.root), '--machine', str(path), '--model', 'mistral-5-flash:compact', '--layout', '1x4',
+                                   '-c', check])
+        self.assertEqual(rest, ['-c', check])
+        self.assertEqual(cli.python(opts, rest), 0)
+        self.assertEqual(json.loads((ROOT/'config/active.json').read_text()), dict(model=MODEL, precision='standard', machine='example-2x2'))
 
 
 # What the test puts in front of bin/rapidtt: a host with four pretended cards, and the card files of this test.

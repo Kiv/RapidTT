@@ -739,9 +739,15 @@ def any_card(host):
 
 
 def python(args, rest):
-    """The Python of the runtime, in the caller's directory. Imports use the copy whose config/active.json names this machine."""
+    """The Python of the runtime, in the caller's directory. Imports use the copy whose config/active.json names this machine.
+    --model and --layout say what this run is of in that copy, and leave the file of the tree alone."""
     machine = Machine(args.home, args.machine, args.hosts.split(',') if args.hosts else None, look=any_card)
     active = json.loads((ROOT/'config/active.json').read_text()) | dict(machine='local')
+    if args.model:
+        model, precision = model_of(args.model)
+        active.update(model=model, precision=precision)
+    if args.layout:
+        active['layout'] = args.layout
     profile = machine.profile
     if not (Path(profile['runtime'])/'python').is_file():
         die(f'{profile["runtime"]} is not there: bin/rapidtt setup')
@@ -801,7 +807,9 @@ def arguments(argv):
     if argv[:1] in (['get'], ['python']):               # their words are not for this parser
         rest, own = argv[1:], []
         if argv[0] == 'python':
-            while rest[:1] and rest[0].partition('=')[0] in ('--home', '--machine', '--hosts'):
+            common.add_argument('--model', metavar='MODEL[:LEVEL]', help='instead of what config/active.json names')
+            common.add_argument('--layout', metavar='RANKSxCARDS', help='of the machine, for this run only')
+            while rest[:1] and rest[0].partition('=')[0] in ('--home', '--machine', '--hosts', '--model', '--layout'):
                 n = 1 if '=' in rest[0] else 2
                 own, rest = own+rest[:n], rest[n:]
         else:

@@ -1,0 +1,12 @@
+{
+  "hosts": ["localhost"],
+  "cards": 4,
+  "pcie": [[4, 4], [4, 4], [4, 4], [4, 4]],
+  "gddr_gib": 32,
+  "ram_gib": 220,
+  "runtime": "/opt/rapidtt/runtime",
+  "weights": "/opt/rapidtt/weights",
+  "releases": {
+    "mistral-5-flash": "/opt/rapidtt/weights/releases/mistral-5-flash"
+  }
+}
