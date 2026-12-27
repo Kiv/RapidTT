@@ -450,9 +450,11 @@ class Load:
         self.each(which, part, parts, tiles.__setitem__, plain=plain)
         return tiles
 
-    def each(self, which, part, parts, give, live=None, often=None, plain=False):
+    def each(self, which, part, parts, give, live=None, often=None, plain=False, *, dma=None):
         """give(i, its pages [pages, bytes]) for the i-th of them, from several threads. live: weights.Live: without the inner values that do nothing. Then some have
-        fewer units. often: weights.Often, if rows_apart() shall put the rows that are needed most often first. plain: whole tiles of `down`, for no step reads these."""
+        fewer units. often: weights.Often, if rows_apart() shall put the rows that are needed most often first. plain: whole tiles of `down`, for no step reads these.
+        dma: optional {expert: destination bytes}. For host-only MXFP4 weights,
+        write the final bank-major layout directly there instead of calling give."""
         weights, count = self.weights, self.count
         within, of = weights.inner(part, parts)         # of the inner values in this set: it can be made for some of the cards only
         shape = replace(self.shape, inner=self.shape.inner*of//parts)
@@ -463,9 +465,33 @@ class Load:
         slots, mine = live.slots(self.name, part) if live else {}, shape.inner//TILE//of
         marks = often.marks(self.name, part) if often else {}
         mine = slice(within*mine, (within+1)*mine)
+        if dma is not None:
+            if (plain or not self.sparse or self.up != 576 or shape.gated or
+                    any(a.dtype != np.uint8 or not a.flags.c_contiguous or a.shape[-1] != 576 for a in (up, down))):
+                raise ValueError('direct DMA layout requires contiguous, ungated sparse MXFP4 matrices')
+            write = backend().rapid_nn_rows_dma
+            write.argtypes = c_void_p, c_void_p, c_int64, c_int64, c_int64, c_void_p, c_int64, c_void_p
 
         def one(i):
             e = which[i]
+            if dma is not None:
+                dst = dma[e]
+                width = shape.io//TILE
+                if e in slots:
+                    source = fewer_units(up[e][:, mine], down[e][mine], shape, slots[e])
+                    second, n = None, len(source)
+                else:
+                    source, second, n = up[e][:, mine], down[e][mine].ctypes.data, self.units(parts)
+                bits = np.ascontiguousarray(marks[e], np.uint8) if often else None
+                if (not dst.flags.c_contiguous or not dst.flags.writeable or dst.dtype != np.uint8 or dst.nbytes != n*UNIT
+                        or bits is not None and bits.shape != (n, shape.columns*TILE//8)
+                        or n < 1 or source.nbytes != n*UNIT//(2 if second else 1)
+                        or (second and down[e][mine].nbytes != source.nbytes)):
+                    raise ValueError(f'{self.name}: unexpected DMA layout for expert {e}')
+                if write(source.ctypes.data, second, up.shape[2], width, n,
+                         bits.ctypes.data if often else None, often.kept if often else 0, dst.ctypes.data):
+                    raise ValueError(f'{self.name}: invalid MXFP4 row marks for expert {e}')
+                return
             pages = fewer_units(up[e][:, mine], down[e][mine], shape, slots[e]) if e in slots else units(up[e], down[e], shape, within, of)
             if self.sparse and (not plain or self.up == 320):
                 pages = rows_apart(pages, self.shape, marks.get(e), self.up)

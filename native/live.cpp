@@ -314,20 +314,35 @@ namespace {
 // stand for every unit, one behind the other, 12 tiles of `up` and 768 bytes of the exponents of `down`, then for every unit those of its rows that come first, `kept` of them, and then for
 // every unit the others. For piece x of `up` and of the exponents and for the i-th row of unit u that is bank (x+u)%8 and (i+u)%8. first: [units][inner values of a unit] bits, the lowest
 // one of a byte first: `kept` of each unit are 1, and these come first. null: all of them do. kernels/nn_experts.hpp says how the words of these stand.
-template<int64_t up_bytes>
-int rows_apart(const uint8_t* in, int64_t width, int64_t units, const uint8_t* first, int64_t kept, uint8_t* out) {
+// DMA writes bank-major directly into the final pinned destination. With separate
+// matrices an untrimmed expert can skip units(), including its full page shuffle.
+template<int64_t up_bytes, bool dma = false, bool separate = false>
+int rows_apart(const uint8_t* in, int64_t width, int64_t units, const uint8_t* first, int64_t kept, uint8_t* out,
+               const uint8_t* down = nullptr, int64_t stride = 0) {
     constexpr int64_t page = 8, banks = 8, all = 192, half = all/2, of_up = half*up_bytes/banks, of_exponents = 768, upper = of_up+of_exponents;
     constexpr int64_t page_bytes = page/2*(up_bytes+tile_bytes);
     if (!in || !out || width < 8 || width%8 || half%width || units < 1) return -1;
     const int64_t columns = half/width, slots = columns*side, row = width*side/2, piece = width/8;
     if (!first) kept = slots;
     if (kept < 0 || kept > slots || kept%banks) return -1;
+    if constexpr (separate) if (!down || stride < units*columns) return -1;
     const auto tile = [&](int64_t u, int64_t t) {
+        if constexpr (separate) {
+            // up[width, stride], down[units*columns, width]. A down bank
+            // takes its piece of every column before the next bank.
+            if (t < half) return in+(t/columns*stride+u*columns+t%columns)*tile_bytes;
+            const int64_t q = t-half;
+            return down+((u*columns+q/piece%columns)*width+q/(piece*columns)*piece+q%piece)*tile_bytes;
+        }
         const int64_t p = t/page;
         return in+((u*(all/page)+p/banks*banks+(p%banks+u)%banks)*page+t%page)*tile_bytes;
     };
     // So many bytes from there on in a bank, which can go on in the next page of it
     const auto put = [&](int64_t bank, int64_t at, const uint8_t* from, int64_t n) {
+        if constexpr (dma) {
+            std::memcpy(out+bank*units*(all/page/banks)*page_bytes+at, from, n);
+            return;
+        }
         while (n) {
             const int64_t in_page = at%page_bytes, now = std::min(n, page_bytes-in_page);
             std::memcpy(out+(at/page_bytes*banks+bank)*page_bytes+in_page, from, now);
@@ -390,4 +405,10 @@ extern "C" int rapid_nn_rows_apart(const uint8_t* in, int64_t width, int64_t uni
     if (up_bytes == tile_bytes) return rows_apart<tile_bytes>(in, width, units, first, kept, out);
     if (up_bytes == 320) return rows_apart<320>(in, width, units, first, kept, out);
     return -1;
+}
+
+extern "C" int rapid_nn_rows_dma(const uint8_t* in, const uint8_t* down, int64_t stride, int64_t width, int64_t units,
+                                  const uint8_t* first, int64_t kept, uint8_t* out) {
+    if (down) return rows_apart<tile_bytes, true, true>(in, width, units, first, kept, out, down, stride);
+    return rows_apart<tile_bytes, true>(in, width, units, first, kept, out);
 }

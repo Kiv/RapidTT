@@ -366,7 +366,11 @@ class Homes:
                     to[begin[e]:][:len(some)] = some
                 if e in rooms:                          # in RAM one bank behind the other
                     rooms[e].reshape(BANKS, -1, load.bytes)[:] = some.reshape(-1, BANKS, load.bytes).swapaxes(0, 1)
-            load.each(which, part, self.parts, give, self.live, self.often)
+            # With four readers and no permanent device residents the
+            # staging pages only ever feed a bank transpose in give().
+            direct = (not stay and self.parts == 4 and self.live and self.often and
+                      load.sparse and load.up == 576 and not load.shape.gated and len(rooms) == len(which))
+            load.each(which, part, self.parts, give, self.live, self.often, **({'dma': rooms} if direct else {}))
             for e, room in rooms.items():
                 self.memory[reader].add(*self.spot[layer, e], room)
         if stay:
