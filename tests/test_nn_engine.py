@@ -486,22 +486,33 @@ class Driven(unittest.TestCase):
         ranks.shutdown(2)
 
     def test_draft_ahead_respects_page_boundary(self):
-        """draft_multi_ahead must not run past a slot's allocated KV pages at a 4096-token boundary."""
+        """draft_multi and draft_multi_ahead must not run past allocated KV pages for any entry, including recorded depth key[2] and asymmetric drafted[l]==0."""
         e = engine(slots=2, pool=4*4096)
         d = Driver(e, e.link, max_batch=2, dspark_multi=True, lookahead=3, chunked_prefill=Chunks(e))
-        orig_ahead, calls = e.draft_multi_ahead, 0
+        orig_ahead, orig_multi, calls = e.draft_multi_ahead, e.draft_multi, [0, 0]
 
-        def checked_ahead(entries, depth):
-            nonlocal calls
-            calls += 1
+        def check_entries(entries, depth, kind):
+            key = e.drafts(len(entries), depth)
+            if not key:
+                return
             for slot, pos, _ in entries:
                 have = len(e.paged_kv.pages_of(slot))
-                need = e.paged_kv.needed_pages(pos+1+depth)
-                self.assertLessEqual(need, have, f'draft_multi_ahead past allocated KV pages: slot={slot} pos={pos} depth={depth} have={have}')
+                need = e.paged_kv.needed_pages(pos+1+key[2])
+                self.assertLessEqual(need, have, f'{kind} past allocated KV pages: slot={slot} pos={pos} depth={depth} rec={key[2]} have={have}')
+
+        def checked_ahead(entries, depth):
+            calls[0] += 1
+            check_entries(entries, depth, 'draft_multi_ahead')
             return orig_ahead(entries, depth)
 
-        with patch.object(e, 'draft_multi_ahead', checked_ahead):
-            for seed in range(10):
+        def checked_multi(entries, depth):
+            calls[1] += 1
+            check_entries(entries, depth, 'draft_multi')
+            return orig_multi(entries, depth)
+
+        with patch.object(e, 'draft_multi_ahead', checked_ahead), patch.object(e, 'draft_multi', checked_multi):
+            # Solo crossing 4096 with recorded depth key[2] >= asked (Toy has depths {1:(3,7), 2:(7,)})
+            for seed in range(6):
                 prompt = text(random.Random(seed), 4085+seed % 8)
                 header = dict(op='generate', id=f'r-{seed}', max_tokens=24, mode='greedy', sampling={'temperature': 0})
                 d.admit([(header, prompt, None)])
@@ -509,7 +520,22 @@ class Driven(unittest.TestCase):
                     d.tick()
                     if not d.reqs and not d.backlog:
                         break
-        self.assertGreater(calls, 0, 'draft_multi_ahead never ran')
+            # Multi-stream: stream A at 4094..4095 with low acceptance (drafted=0) + stream B drafting at depth=3 (recorded key[2]=7!)
+            p_a = text(random.Random(101), 4094)
+            p_b = text(random.Random(102), 64)
+            d.admit([
+                (dict(op='generate', id='ra', max_tokens=16, mode='greedy', sampling={'temperature': 0}), p_a, None),
+                (dict(op='generate', id='rb', max_tokens=16, mode='greedy', sampling={'temperature': 0}), p_b, None),
+            ])
+            for req in d.reqs.values():
+                if req.rid == 'ra':
+                    req.right, req.wrong = 0.01, 100.0
+            for _ in range(40):
+                d.tick()
+                if not d.reqs and not d.backlog:
+                    break
+        self.assertGreater(calls[0], 0, 'draft_multi_ahead never ran')
+        self.assertGreater(calls[1], 0, 'draft_multi never ran')
         e.close()
 
 

@@ -319,11 +319,21 @@ class Driver(BatchDriver):
         (begun, those), self.asked = self.asked or (None, 0), None
         ahead = begun == entries and those
         depth, drafted = self._worth(decode, (those,) if ahead else depths, self.micro//2 if read else self.micro, copies, started=ahead)
+        draft_key = model.drafts(len(entries), depth) if depth and entries else None
+        if draft_key and any(l.fed+1+draft_key[2] > self._limit for l in others if l.fed):
+            depth, draft_key = 0, None
+            for l in others:
+                drafted[l] = 0
         rows = {l: 1+n for l, n in drafted.items()}
         for l, n in self._share(read, self.micro-sum(rows.values())).items():
             if n := self._until_mark(l.key, n, chunk=False):
                 rows[l] = n
-        if not self._ensure_pages({l.key: l.fed+n for l, n in rows.items()}, shield_rids):
+        demand = {l.key: l.fed+n for l, n in rows.items()}
+        if draft_key:
+            for l in others:
+                if l.fed:
+                    demand[l.key] = max(demand.get(l.key, 0), l.fed+1+draft_key[2])
+        if not self._ensure_pages(demand, shield_rids):
             return self._step([l for l in lives if l.key.rid in self.reqs], shield_rids=shield_rids)
         # What is known, for a prompt the next rows, and then the drafts behind it.
         chunks, drafts, clock = {l: l.inputs(min(n, l.pending)) for l, n in rows.items()}, {}, time.monotonic()
@@ -402,8 +412,10 @@ class Driver(BatchDriver):
             copies = self._copies(ends)
             others = [l for l in ends if l not in copies]
             if self.later and others:
-                if self._have_pages({l: range(1+self.later) for l in others}):
-                    self.asked, self.drafting = (self._drafting(others)[0], self.later), time.monotonic()
+                entries = self._drafting(others)[0]
+                key = self.model.drafts(len(entries), self.later) if entries else None
+                if key and self._have_pages({l: range(1+key[2]) for l in others}):
+                    self.asked, self.drafting = (entries, self.later), time.monotonic()
                     self.model.draft_multi_ahead(*self.asked)
                     if getattr(self.model.net, 'ngrams', None):   # the first row of each is known before its drafts
                         self.model.net.table.ahead_of((l.seq.tokens, l.generated[-1]) for l in others)

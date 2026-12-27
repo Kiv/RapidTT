@@ -1661,6 +1661,8 @@ class BatchDriver(Driver):
         # next draft exchange validates every seed again after any slot changes.
         if (not model.again and not finished
                 and all(r.count > len(r.live.generated) and r.live.fed + most <= limit
+                        and (self.paged_kv is None
+                             or self.paged_kv.needed_pages(r.live.fed + most) <= len(self.paged_kv.pages_of(int(model.slots[r.live.seq]))))
                         for r in active_reqs)):
             next_entries = [(int(model.slots[r.live.seq]), r.live.fed, int(r.live.generated[-1]))
                             for r in active_reqs]
