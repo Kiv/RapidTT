@@ -52,7 +52,10 @@ class Converter(convert.Converter):
         first = 0
         for source in sources:
             columns = slice(first, first+len(self.r.raw(source+'.weight')))
-            self.where[source+'.weight'], first = (name, columns), columns.stop
+            # head.few is a proposal filter. Never replace the scoring head with it.
+            if name != 'head.few':
+                self.where[source+'.weight'] = name, columns
+            first = columns.stop
 
     def moe(self, name, at, file):
         super().moe(name, at, file)
