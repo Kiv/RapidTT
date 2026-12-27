@@ -4,6 +4,23 @@
 #include "nn_io.hpp"
 
 namespace nn::letter {
+// Wait until all 16 senders have read and cleared any previous letter (line[0] is cleared last in nn_push.hpp).
+// scratch: at least 16*16 = 256 bytes of L1.
+inline void wait_clear(uint32_t scratch, uint32_t args) {
+    const uint32_t to = get_common_arg_val<uint32_t>(args);
+    for (;;) {
+        for (uint32_t k = 1; k <= 16; ++k) {
+            const uint32_t sender = get_common_arg_val<uint32_t>(args+k);
+            noc_async_read_one_packet(get_noc_addr(sender & 0xffff, sender >> 16, to), scratch+16*(k-1), 16);
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        bool clear = true;
+        for (uint32_t k = 0; k < 16; ++k) clear &= *nn::words(scratch+16*k) == 0;
+        if (clear) return;
+    }
+}
+
 // args: the first of 17 common arguments: where the senders look for it, and which cores they are (nn/push.py: Mail)
 inline void send(uint32_t from, uint32_t bytes, uint32_t args) {
     const uint32_t to = get_common_arg_val<uint32_t>(args);

@@ -49,9 +49,19 @@ inline bool noc_cmd_buf_ready(uint32_t, uint32_t) {
 static void answer(Block& b) { b.arrive(); b.arrive = {}; }
 template <bool count, bool posted> void noc_async_write_one_packet_with_trid(uint32_t from, uint64_t to, uint32_t bytes, uint32_t id, uint8_t, uint8_t, uint32_t) {
     while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {}
-    if (!(blocks || columns) || posted || !count || id != 1+sent%slots || from != base+(id-1)*(3*chunk/slots) || bytes > 3*chunk/slots) std::puts("wrong block write"), std::exit(1);
-    const uint32_t receivers = (((words(mail)[1] >> 8 & 255)/8)+1-side)/2;
-    const uint64_t flag = get_noc_addr_helper(to >> 32, flags+(columns ? 0 : 4*(sent/receivers%2)));
+    const uint32_t stride = 3*chunk/slots, slot_base = base+(id-1)*stride;
+    const bool same_piece = !(blocks || columns) && !pending.empty() && pending.back().id == id && (pending.back().flag >> 32) == (to >> 32);
+    if (posted || !count || bytes > stride || from < slot_base || from+bytes > slot_base+stride) std::puts("wrong block write"), std::exit(1);
+    if (same_piece) {
+        auto prev = std::move(pending.back().arrive);
+        pending.back().arrive = [prev = std::move(prev), from, to, bytes] { if (prev) prev(); deliver(from, to, bytes); };
+        tag = id, posted_state = false, delay = 2*late;
+        if (!late) answer(pending.back());
+        return;
+    }
+    if (id != 1+sent%slots || from != slot_base) std::puts("wrong block write"), std::exit(1);
+    const uint32_t receivers = blocks ? (((words(mail)[1] >> 8 & 255)/8)+1-side)/2 : 1;
+    const uint64_t flag = get_noc_addr_helper(to >> 32, flags+(blocks ? 4*(sent/receivers%2) : 0));
     ++sent;
     pending.push_back({id, flag, [=] { deliver(from, to, bytes); }});
     tag = id, posted_state = false, delay = 2*late;
@@ -72,16 +82,14 @@ template <uint32_t buf, uint32_t mode> void noc_write_init_state(uint32_t, uint3
     posted_state = buf == write_cmd_buf && mode == CQ_NOC_mkP && vc == NOC_UNICAST_WRITE_VC;
 }
 template <bool, bool posted> void noc_async_write_one_packet(uint32_t from, uint64_t to, uint32_t bytes, uint8_t, uint32_t) {
-    if (blocks || columns || !posted) std::puts("wrong write mode"), std::exit(1);
+    if (!posted) std::puts("wrong write mode"), std::exit(1);
     writes.push_back([=] { deliver(from, to, bytes); });
     if (!late) finish(writes, 0);
 }
 inline void noc_async_posted_writes_flushed() { finish(writes, 0); }
 template <bool> void noc_semaphore_inc(uint64_t to, uint32_t by, uint8_t, uint32_t) {
-    if (blocks || columns) {
-        if (pending.empty() || pending.front().flag != to || pending.front().arrive) std::puts("early or out of order flag"), std::exit(1);
-        pending.erase(pending.begin());
-    }
+    if (pending.empty() || pending.front().flag != to || pending.front().arrive) std::puts("early or out of order flag"), std::exit(1);
+    pending.erase(pending.begin());
     there[to] += by;
 }
 inline void noc_async_atomic_barrier(uint8_t) {}
@@ -108,7 +116,7 @@ int main(int n, char** a) {
             line[0] = kind; line[1] = std::atoi(a[6]); line[2] = std::atoi(a[5]); line[3] = flags;
             for (int i = 7; i < n; ++i) { line[4+(i-7)/3*4] = kind; line[5+(i-7)/3*4+(i-7)%3] = std::strtoul(a[i], nullptr, 10); }
             sent = 0, overlapped = false;
-            slots = 4;
+            slots = (blocks || columns) ? 4 : 3;
             for (uint32_t i = 1; blocks && i <= (line[1]&15); ++i) if ((line[4*i+2]&0xffff) > 3*chunk/4) slots = 3;
             Letter::push(side);
             if (late && sent >= slots && !overlapped) return std::puts("no read behind the writes"), 1;

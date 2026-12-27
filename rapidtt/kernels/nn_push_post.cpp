@@ -30,7 +30,10 @@ void kernel_main() {
             bits[b/32] |= (~0u << (b%32)) & (~0u >> (31-last%32));
         }
     }
-    if (sides == 3) letter.send(1, get_common_arg_val<uint32_t>(2), flag, 4);          // each sender has a core
+    if (sides == 3) {
+        nn::letter::wait_clear(get_write_ptr(31)+256, 4);
+        letter.send(1, get_common_arg_val<uint32_t>(2), flag, 4);          // each sender has a core
+    }
     nn::mark(1);
     const uint32_t mask = flag+16;
     for (uint32_t i = 0; i < 4; ++i) nn::words(mask)[i] = sides == 3 ? bits[i] : 0;

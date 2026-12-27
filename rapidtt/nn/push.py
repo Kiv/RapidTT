@@ -114,7 +114,7 @@ def ask(cards, letter, *tensors, later=0, after=0):
     words = [*letter[:4], *(w for i in range(0, len(more), 3) for w in (kind, *more[i:i+3]))]
     if 4*len(words) > LETTER:
         raise ValueError(f'a letter of {4*len(words)} bytes')
-    p.buffer(31, p.all[-1:], 'uint32', 1, page=16*16 if after else -(-LETTER//64)*64)
+    p.buffer(31, p.all[-1:], 'uint32', 1, page=16*16)
     p.move('nn_letter', p.all[-1:], common=[mail.address, *mail.senders, *words, after], buffer=31, later=later)
     p.run(*tensors)
 

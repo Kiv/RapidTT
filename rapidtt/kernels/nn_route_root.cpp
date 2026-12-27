@@ -125,6 +125,7 @@ void kernel_main() {
 #ifdef NN_PUSH
     // The memory brings a unit to every core while the programs before the experts run
     if (count) {
+        nn::letter::wait_clear(get_write_ptr(cb_post), NN_PUSH+3);
         nn::letter::Experts letter = {nn::words(get_write_ptr(cb_post))};
         for (uint32_t i = 0, core = 0; i < count && core < cores; ++i) {
             const uint32_t units = out[6+i*wide], n = units < cores-core ? units : cores-core;

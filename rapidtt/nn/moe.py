@@ -247,7 +247,7 @@ class Router:
         raw(8, shape.experts*2)
         homes = getattr(experts, 'homes', None)
         if homes or letter:
-            raw(9, homes.post_bytes+64 if homes else LETTER)
+            raw(9, max(homes.post_bytes+64 if homes else 0, 16*16))
         p.buffer(16, used, 'fp32', 1+(shape.score == 'sigmoid'), tile=tile)
         p.buffer(17, used, 'fp32', 1)
         p.semaphore(cores=used)
@@ -604,7 +604,7 @@ class Experts:
         if not (mail := self._reserve(rows)):
             return
         p, late = Launch(self.cards), self.homes.late
-        p.buffer(31, p.all[-1:], 'uint32', 1, page=-(-LETTER//64)*64)
+        p.buffer(31, p.all[-1:], 'uint32', 1, page=512)
         common = [chosen.buffer_address(), late.buffer_address(), self._to(), mail.flag.buffer_address()]
         p.move('nn_push_post', p.all[-1:], common=[*common, mail.address, *mail.senders], all=len(p.all), most=rows.most)
         p.run(chosen, late, mail.flag, self.area)

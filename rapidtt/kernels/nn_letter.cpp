@@ -17,6 +17,7 @@ void kernel_main() {
             for (uint32_t i = 0; i < 16; ++i) ready &= *nn::words(letter+16*i+(after & 15)) != 0;
         } while (!ready);
     }
+    nn::letter::wait_clear(letter, 0);
     for (uint32_t i = 0; i < words; ++i) nn::words(letter)[i] = get_common_arg_val<uint32_t>(17+i);
     nn::settle(letter+4*(words-1));
     nn::letter::send(letter, 4*words, 0);

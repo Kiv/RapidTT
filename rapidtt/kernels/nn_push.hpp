@@ -143,7 +143,8 @@ struct Letter {
             while (!line[4*i]) invalidate_l1_cache();
             for (uint32_t j = 0; j < 3; ++j) said[3*i+j] = line[4*i+1+j];
         }
-        for (uint32_t i = 0; i < mail_lines; ++i) line[4*i] = 0;
+        // Clear line[0] last so senders' mail-clear polls (nn_letter.hpp: wait_clear) only see 0 once every word is cleared.
+        for (int32_t i = mail_lines-1; i >= 0; --i) line[4*i] = 0;
         experimental::dma_async_read_barrier(0);
         const uint32_t bank = get_arg_val<uint32_t>(0), to = said[1], flag = said[2];
         const uint32_t page = kind == 1 ? fact[0] : chunk/2, shape = kind == 1 ? fact[1] : 1;
@@ -225,31 +226,24 @@ struct Letter {
                 uint32_t from = base+i*stride;
                 if (kind != 1) {
                     noc_async_write_one_packet_with_trid<true, false>(from, get_noc_addr_helper(p.xy, to+p.first), p.bytes, 1+i, write_cmd_buf, noc_index, NOC_UNICAST_WRITE_VC);
-                    if (sent < (four ? 3u : 2u)) continue;
                 } else {
-                    // Experts still use posted writes: up alone takes >= 768 clocks before down needs its exponents. The longest
-                    // observed tail was 233 clocks; waiting for replies cost 0.73 us to the first eight banks (docs/engine.md, 5).
                     uint32_t there = to+p.first*page;
-                    noc_async_posted_writes_flushed();
                     for (uint32_t d = 0; d < deep; ++d, from += page, there += 8*page)
-                        noc_async_write_one_packet<false, true>(from, get_noc_addr_helper(p.xy, there), page, noc_index, NOC_UNICAST_WRITE_VC);
+                        noc_async_write_one_packet_with_trid<true, false>(from, get_noc_addr_helper(p.xy, there), page, 1+i, write_cmd_buf, noc_index, NOC_UNICAST_WRITE_VC);
                     // With sparse down, stop at its exponents. Its rows come after ALL units, and the core reads only those it needs.
-                    if (exps) noc_async_write_one_packet<false, true>(from, get_noc_addr_helper(p.xy, to+8*deep*page+p.first*exps), exps, noc_index, NOC_UNICAST_WRITE_VC);
+                    if (exps) noc_async_write_one_packet_with_trid<true, false>(from, get_noc_addr_helper(p.xy, to+8*deep*page+p.first*exps), exps, 1+i, write_cmd_buf, noc_index, NOC_UNICAST_WRITE_VC);
                 }
+                if (sent < (four ? 3u : 2u)) continue;
             }
             const uint32_t i = slot(done++);
-            if (kind != 1) {
-                // A flag can overtake the last bytes. Wait in issue order: until the NoC takes the command, even a fresh write can look complete.
-                while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {}
-                while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, 1+i)) {}
-            }
+            // A flag can overtake the last bytes. Wait in issue order: until the NoC takes the command, even a fresh write can look complete.
+            while (!noc_cmd_buf_ready(noc_index, write_cmd_buf)) {}
+            while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, 1+i)) {}
             const Piece& p = of[i];
             noc_semaphore_inc<false>(get_noc_addr_helper(p.xy, p.flag), 1, noc_index, NOC_UNICAST_WRITE_VC);
         }
-        if (kind != 1) {
-            noc_async_write_set_trid(0);
-            noc_write_init_state<write_cmd_buf, CQ_NOC_mkP>(noc_index, NOC_UNICAST_WRITE_VC);  // back to posted writes for the ring
-        } else noc_async_posted_writes_flushed();
+        noc_async_write_set_trid(0);
+        noc_write_init_state<write_cmd_buf, CQ_NOC_mkP>(noc_index, NOC_UNICAST_WRITE_VC);  // back to posted writes for the ring
         noc_async_atomic_barrier(noc_index);
     }
 
