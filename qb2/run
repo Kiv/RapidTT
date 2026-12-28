@@ -49,7 +49,7 @@ case "${1-}" in
             set --
         fi
         exec "${prefix[@]}" bin/rapidtt serve mistral-5-flash:standard --machine "$machine" --cards 4 \
-            --host 127.0.0.1 --port "${M5_PORT:-18051}" --no-images \
+            --host 127.0.0.1 --port "${M5_PORT:-18051}" --no-images --batch=4 \
             --kv-offload-gb=12 --radix-snapshot-gb=4 \
             --restore-reasoning --loop-guard think "$@"
         ;;
