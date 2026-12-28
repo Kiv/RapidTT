@@ -52,9 +52,10 @@ struct Division {
             if (all < NN_DIVIDE) return;
             skip = first(all, card), pages = first(all, card+1)-skip;
         } else {
-            // A run shares one read of the keys. On long drafts the rounds of counting
-            // for all its rows cost more than exchanging the lists, even with that read.
-            if (!r.first(r.n-1) && (r.n < 4 || r.position(0)+1 < 32*NN_DIVIDE)) return;
+            // A run shares one read of the keys. Scale the split threshold by row count:
+            // n rows do n times the scoring work, so a 4-row draft run wins from 32*NN_DIVIDE/4
+            // positions while a single row keeps the unsplit path up to 32*NN_DIVIDE.
+            if (!r.first(r.n-1) && r.n*(r.position(0)+1) < 32*NN_DIVIDE) return;
             begin = first(r.n, card), end = first(r.n, card+1);
 #if NN_QUARTERS
             if (r.n == 4 && !r.first(3) && r.position(0)+1 >= 131072 && r.position(3) < cores*16*batch*32)
