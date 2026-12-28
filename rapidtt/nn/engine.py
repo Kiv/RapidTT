@@ -263,7 +263,7 @@ class Program:
     def _tell(self, result):
         self.answer.tell(result, self.post[0] if self.post else None)
 
-    def record(self):
+    def record(self, time=True):
         parts, result = self._parts(), None
 
         def go_on():
@@ -275,7 +275,10 @@ class Program:
                 self.behind()
         while result is None:
             self.parts.append(Recording(self.cards, go_on))
-        self.ms = self.time()
+        if time:
+            self.ms = self.time(3 if time is True else time)
+        else:
+            self.ms = [0.]*len(self.parts)
 
     def time(self, times=3):
         """Replay it, and wait for every part: how many ms each takes at best. The first time something else may still be going on. All parts in their
@@ -443,21 +446,34 @@ class StepEngine(Engine):
             gc.collect()
             start = time.monotonic()
             for p in self.link.programs:
-                step(p)
+                p.record(time=False) if step is Program.record else step(p)
             for (n, kind, *depth), p in order(step):
-                if kind == 'draft':
-                    self._send_drafts(n, *depth, [(slot, 1, 0) for slot in range(n)])
-                elif kind == 'tail':
-                    self._send_words(self.widths[0], 1, computed=False)
-                elif kind != 'rest':            # it takes nothing: the next step would wait forever for somebody to take a parcel with n-grams (Qwen4)
-                    self._send_words(n, n)
-                step(p)
+                # Steps and drafts are timed separately below; skip posting a letter when recording without replay.
+                record_only = step is Program.record and kind in (None, 'ids', 'logits', 'draft')
+                if not record_only:
+                    if kind == 'draft':
+                        self._send_drafts(n, *depth, [(slot, 1, 0) for slot in range(n)])
+                    elif kind == 'tail':
+                        self._send_words(self.widths[0], 1, computed=False)
+                    elif kind != 'rest':            # it takes nothing: the next step would wait forever for somebody to take a parcel with n-grams (Qwen4)
+                        self._send_words(n, n)
+                if step is Program.record:
+                    if record_only:
+                        p.record(time=False)
+                    else:
+                        p.record(time=1 if kind == 'rest' else (2 if self.cards.hosts == 1 else 3))
+                else:
+                    step(p)
             self.seconds[step.__name__] = time.monotonic()-start
         self.tolds = {p: draw.Told(p.answer.arrays[-1], self.cards.hosts, forms[self.widths[0] if key[1] == 'tail' else key[0]], self.words, net.cap, net.order)
                       for key, p in self.programs.items() if key[-1] == 'logits'}
         if self.depths:
             self._time_drafts()
         self.step_ms = {kind: self._time_steps(kind) for kind in (None, 'ids', 'logits')}      # [ms of a step of 0, 1, 2... rows]
+        for kind in (None, 'ids', 'logits'):
+            for width in self.widths:
+                p = self.programs[width, kind]
+                p.ms = [self.step_ms[kind][width]/max(len(p.parts), 1)]*len(p.parts)
         if getattr(net, 'homes', None):         # and of a prompt, whose words are new: their experts have to come from RAM
             self.step_ms['new'] = self._time_steps('ids', new=True)
         # Each chunk has been timed three times in a row. With two hosts the network between them can be busy for just that long: 34 ms seemed to be 46, and 160 ms 205, and the driver took
@@ -505,10 +521,10 @@ class StepEngine(Engine):
         self._send(width, [self._run(0, 0, words, words)], computed=computed)
 
     def _often(self):
-        """How many times a short program runs to know how long it takes. With one host the best of three is the same at every start. With two each run also has
+        """How many times a short program runs to know how long it takes. With one host the best of two is the same at every start. With two each run also has
         the time that one waits for the other, whose start is a ms later or earlier: a draft of 1.5 ms seemed to take up to 2.9, and the driver asked for fewer
         proposals then, until the end of the server. Both hosts have to run it equally often."""
-        return 3 if self.cards.hosts == 1 else 24
+        return 2 if self.cards.hosts == 1 else 24
 
     def _time_drafts(self):
         """Each behind a few words that the model itself has written. The drafts look again at every word that is nearly as good as the first one, and behind a token that nobody would write there these
@@ -534,7 +550,7 @@ class StepEngine(Engine):
         for before, width in zip((0, *self.widths), self.widths):
             for n in sorted({before+1, width}):
                 program, some = self.programs[width, kind], []
-                for turn in range(1, 6) if new else (0,):
+                for turn in range(1, 4 if self.cards.hosts == 1 else 6) if new else (0,):
                     self._send_words(width, n, turn=turn)
                     some.append(sum(program.time(1 if new else self._often())))
                 at.append(n), ms.append(float(np.median(some)))

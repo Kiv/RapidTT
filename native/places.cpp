@@ -13,10 +13,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <link.h>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -130,6 +136,106 @@ struct Plan {
     double late = 1e30;
 };
 
+struct CachedPlan {
+    std::vector<std::array<int64_t, 2>> at;
+    double late = 1e30;
+};
+
+struct PlanKey {
+    uint32_t size = 0;
+    std::vector<Program> programs;
+    bool operator==(const PlanKey &o) const {
+        if (size != o.size || programs.size() != o.programs.size())
+            return false;
+        for (size_t i = 0; i < programs.size(); ++i)
+            if (programs[i].kernels != o.programs[i].kernels || programs[i].rest != o.programs[i].rest || programs[i].big != o.programs[i].big)
+                return false;
+        return true;
+    }
+};
+
+std::pair<uint64_t, uint64_t> hash_key(const PlanKey &k) {
+    auto mix = [](uint64_t x) {
+        x += 0x9e3779b97f4a7c15ull;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    };
+    uint64_t h1 = 0xcbf29ce484222325ull ^ mix(k.size) ^ mix(k.programs.size());
+    uint64_t h2 = 0x84222325cbf29ce4ull ^ mix(uint64_t(k.size) << 32 | k.programs.size());
+    for (const Program &p : k.programs) {
+        uint64_t w1 = (uint64_t(uint32_t(p.kernels)) << 32) | p.rest;
+        uint64_t w2 = p.big;
+        h1 = (h1 ^ mix(w1)) * 0x100000001b3ull;
+        h1 = (h1 ^ mix(w2)) * 0x100000001b3ull;
+        h2 = mix(h2 ^ w1 ^ (w2 << 13));
+    }
+    return {h1, h2};
+}
+
+struct PlanKeyHash {
+    size_t operator()(const PlanKey &k) const {
+        auto [h1, h2] = hash_key(k);
+        return size_t(h1 ^ (h2 * 0x9e3779b97f4a7c15ull));
+    }
+};
+
+std::string cache_path(uint64_t h1, uint64_t h2) {
+    const char *dir = std::getenv("TT_METAL_CACHE_DIR");
+    if (!dir || !*dir)
+        return {};
+    std::string base = std::string(dir) + "/rapidtt_places";
+    mkdir(base.c_str(), 0700);
+    char name[64];
+    std::snprintf(name, sizeof(name), "/%016llx_%016llx.bin", static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2));
+    return base + name;
+}
+
+bool load_cached(const std::string &path, uint64_t h1, uint64_t h2, uint32_t size, size_t n, CachedPlan &out) {
+    if (path.empty())
+        return false;
+    FILE *f = std::fopen(path.c_str(), "rb");
+    if (!f)
+        return false;
+    struct Header {
+        uint32_t magic, version, size, count;
+        uint64_t h1, h2;
+        double late;
+    } hdr{};
+    bool ok = std::fread(&hdr, sizeof(hdr), 1, f) == 1 && hdr.magic == 0x5254504cu && hdr.version == 1 &&
+              hdr.h1 == h1 && hdr.h2 == h2 && hdr.size == size && (hdr.count == 0 || hdr.count == n);
+    if (ok) {
+        out.late = hdr.late;
+        out.at.resize(hdr.count);
+        ok = hdr.count == 0 || std::fread(out.at.data(), sizeof(out.at[0]), hdr.count, f) == hdr.count;
+    }
+    std::fclose(f);
+    if (!ok)
+        out = {};
+    return ok;
+}
+
+void save_cached(const std::string &path, uint64_t h1, uint64_t h2, uint32_t size, const CachedPlan &plan) {
+    if (path.empty())
+        return;
+    std::string tmp = path + ".tmp." + std::to_string(getpid());
+    FILE *f = std::fopen(tmp.c_str(), "wb");
+    if (!f)
+        return;
+    struct Header {
+        uint32_t magic, version, size, count;
+        uint64_t h1, h2;
+        double late;
+    } hdr{0x5254504cu, 1u, size, uint32_t(plan.at.size()), h1, h2, plan.late};
+    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+              (plan.at.empty() || std::fwrite(plan.at.data(), sizeof(plan.at[0]), plan.at.size(), f) == plan.at.size());
+    ok = std::fclose(f) == 0 && ok;
+    if (ok)
+        std::rename(tmp.c_str(), path.c_str());
+    else
+        ::unlink(tmp.c_str());
+}
+
 // The kernels of a program have one place for all of the trace. Some places have bytes in common: who comes back to his after another one has been there is sent again. at: these places
 Plan place(const Steps &steps, const std::vector<uint32_t> &at) {
     const auto &[programs, bytes, us, ends] = steps;
@@ -225,7 +331,7 @@ struct Trace {
     Allocator *ring = nullptr; // of the cores that compute: the first one that is asked
     std::vector<Call> calls;   // what TT-Metal wants, and what its own answers were
     bool odd = false;          // something is not as this file believes
-    const Plan *plan = nullptr;
+    const CachedPlan *plan = nullptr;
 };
 thread_local Trace *trace;
 bool wanted;
@@ -346,7 +452,30 @@ void allocate_trace_programs(void *self, const void *hal, std::vector<void *> &n
     const double now = steps.late(sent);
     if (now < 2.) // us in all of the trace
         return;
-    const Plan plan = best(steps, heard.ring->size);
+    PlanKey key{heard.ring->size, steps.programs};
+    CachedPlan plan;
+    bool hit = false;
+    static std::mutex cache_mu;
+    static std::unordered_map<PlanKey, CachedPlan, PlanKeyHash> mem_cache;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        if (auto it = mem_cache.find(key); it != mem_cache.end()) {
+            plan = it->second;
+            hit = true;
+        }
+    }
+    if (!hit) {
+        auto [h1, h2] = hash_key(key);
+        const std::string path = cache_path(h1, h2);
+        if (!load_cached(path, h1, h2, key.size, key.programs.size(), plan)) {
+            Plan computed = best(steps, heard.ring->size);
+            plan.at = std::move(computed.at);
+            plan.late = computed.late;
+            save_cached(path, h1, h2, key.size, plan);
+        }
+        std::lock_guard<std::mutex> lock(cache_mu);
+        mem_cache.emplace(std::move(key), plan);
+    }
     if (plan.late > std::min(.9 * now, now - 2.))
         return;
     Trace again;
