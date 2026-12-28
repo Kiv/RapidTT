@@ -280,12 +280,16 @@ def homes(cards, weights, layers, used=None, reserve=1536 << 20, chunks=False):
         if places[-1] >= least:
             break
     copy, _ = sizes(parts)
-    if (pinned := int(copy[how.never:].sum())*own//parts) > (there := host_free()):       # the kernel would end this process, or others
+    often = getattr(weights, 'often', None)
+    names = [n for n, _ in layers]
+    cached = (how.stay == 0 and cards.n == cards.per_host and parts == cards.per_host and
+              often and often.shares == parts and sizes.of(parts) and
+              _has_ram_cache(weights, names, parts))
+    if not cached and (pinned := int(copy[how.never:].sum())*own//parts) > (there := host_free()):       # the kernel would end this process, or others
         raise MemoryError(f'{pinned/1e9:.1f} GB of experts go into the RAM of this host, and {there/1e9:.1f} GB of it are free. '
                           f'config/machines/{MACHINE.name}.json says {MACHINE.ram_gib} GiB')
-    often = getattr(weights, 'often', None)
     return Homes(cards, plan(used, how.stay), 0 if parts < cards.n else places, most, how.readers, spare, plan(used, how.never), units=units, rooms=rooms,
-                 live=sizes.of(parts), often=often if often and often.shares == parts else None, names=[n for n, _ in layers])
+                 live=sizes.of(parts), often=often if often and often.shares == parts else None, names=names)
 
 
 def _sha256_file(path):
@@ -298,6 +302,37 @@ def _sha256_file(path):
 
 def packed_dir(folder, parts):
     return Path(folder)/f'dma_p{parts}'
+
+
+def dma_cache_root():
+    val = os.environ.get('RAPIDTT_DMA_CACHE')
+    if val == '0':
+        return None
+    root = Path(val) if val else Path('/mnt/dma_cache')
+    return root if root.is_dir() else None
+
+
+def _has_ram_cache(weights, names, parts):
+    """Quick check before host_free() whether a matching MAP_SHARED RAM cache is populated."""
+    if os.environ.get('RAPIDTT_DMA_PACKED', '1') == '0':
+        return False
+    root = dma_cache_root()
+    if root is None:
+        return False
+    base = root/f'dma_p{parts}'
+    manifest_path = base/'manifest.json'
+    if not manifest_path.is_file():
+        return False
+    try:
+        found = json.loads(manifest_path.read_text())
+        folder = Path(weights.folder)
+        return (found.get('version') == PACKED_VERSION and found.get('parts') == int(parts) and
+                found.get('layers') == list(names) and found.get('align') == HUGE and
+                found.get('index_sha256') == _sha256_file(folder/'index.json') and
+                all((base/f'part-{p}.bin').is_file() and (base/f'part-{p}.bin').stat().st_size == found.get('total_bytes')
+                    for p in range(parts)))
+    except (OSError, KeyError, ValueError):
+        return False
 
 
 def packed_offsets(lengths, align=PACKED_ALIGN):
@@ -397,7 +432,11 @@ class Homes:
             self.lengths[-1] += size
 
     def _load_packed(self, load):
-        """Load pre-packed per-part host DMA images directly if present and verified."""
+        """Load pre-packed per-part host DMA images directly if present and verified.
+
+        Prefers a RAM-resident 2 MiB-aligned MAP_SHARED cache (e.g. /mnt/dma_cache on tmpfs
+        huge=always) if present and verified, else reads <weights>/dma_p<parts> via O_DIRECT.
+        """
         if (os.environ.get('RAPIDTT_DMA_PACKED', '1') == '0' or any(self.stay) or not self.there.all() or
                 not self.names or not self.live or not self.often or not load.sparse or load.up != 576 or
                 load.shape.gated or len(self.mine) != self.parts or any(self.readers[i] is None for i in self.mine)):
@@ -405,34 +444,47 @@ class Homes:
         folder = getattr(load.weights, 'folder', None)
         if not folder:
             return False
-        base = packed_dir(folder, self.parts)
-        manifest_path = base/'manifest.json'
-        if not manifest_path.exists():
-            return False
-        try:
-            found = json.loads(manifest_path.read_text())
-            expected = packed_manifest(folder, self.names, self.units, self.spot, self.lengths, self.often.kept, self.unit, self.parts)
-        except (OSError, KeyError, ValueError) as exc:
-            print(f'weight_dma: ignoring {manifest_path} ({exc!r}); using live repack', file=sys.stderr, flush=True)
-            return False
-        diff = [k for k in expected if found.get(k) != expected[k]]
-        if diff:
-            print(f'weight_dma: packed {base.name} manifest mismatch on {diff}; using live repack', file=sys.stderr, flush=True)
-            return False
-        jobs = [(i, self.readers[i], base/f'part-{self.readers[i]}.bin') for i in self.mine]
-        for _, _, path in jobs:
-            if not path.is_file() or path.stat().st_size != expected['total_bytes']:
-                print(f'weight_dma: missing or truncated {path}; using live repack', file=sys.stderr, flush=True)
-                return False
-        forget(folder)
-        for reader, _, _ in jobs:
-            self.memory[reader] = DMASegments(self.cards.tt, self._device(reader), self.lengths, 0)
-        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            futures = [pool.submit(self.memory[reader].load_file, path, expected['offsets'], align=expected['align'])
-                       for reader, _, path in jobs]
-            for f in futures:
-                f.result()
-        return True
+        candidates = []
+        if (cache_root := dma_cache_root()) is not None:
+            candidates.append((cache_root/f'dma_p{self.parts}', True))
+        candidates.append((packed_dir(folder, self.parts), False))
+        for base, use_mmap in candidates:
+            manifest_path = base/'manifest.json'
+            if not manifest_path.exists():
+                continue
+            align = HUGE if use_mmap else PACKED_ALIGN
+            try:
+                found = json.loads(manifest_path.read_text())
+                if not use_mmap and found.get('align') in (PACKED_ALIGN, HUGE):
+                    align = found['align']
+                expected = packed_manifest(folder, self.names, self.units, self.spot, self.lengths,
+                                           self.often.kept, self.unit, self.parts, align=align)
+            except (OSError, KeyError, ValueError) as exc:
+                print(f'weight_dma: ignoring {manifest_path} ({exc!r})', file=sys.stderr, flush=True)
+                continue
+            diff = [k for k in expected if found.get(k) != expected[k]]
+            if diff:
+                print(f'weight_dma: {base} manifest mismatch on {diff}; skipping', file=sys.stderr, flush=True)
+                continue
+            jobs = [(i, self.readers[i], base/f'part-{self.readers[i]}.bin') for i in self.mine]
+            if any(not path.is_file() or path.stat().st_size != expected['total_bytes'] for _, _, path in jobs):
+                print(f'weight_dma: missing or truncated files in {base}; skipping', file=sys.stderr, flush=True)
+                continue
+            if not use_mmap:
+                forget(folder)
+            for reader, _, _ in jobs:
+                self.memory[reader] = DMASegments(self.cards.tt, self._device(reader), self.lengths, 0)
+            with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                if use_mmap:
+                    futures = [pool.submit(self.memory[reader].load_mmap, path, expected['offsets'])
+                               for reader, _, path in jobs]
+                else:
+                    futures = [pool.submit(self.memory[reader].load_file, path, expected['offsets'], align=expected['align'])
+                               for reader, _, path in jobs]
+                for f in futures:
+                    f.result()
+            return True
+        return False
 
     def keep(self, load):
         """The experts of the next layer. load: moe.Load. Returns the tensor with those that stay, None if there are none, and [cards, experts, 2]: address and units of

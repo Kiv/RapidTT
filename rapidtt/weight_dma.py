@@ -221,6 +221,36 @@ class DMASegments:
             os.close(fd)
         self.report()
 
+    def load_mmap(self, path, offsets):
+        """Map a RAM-resident hugepage-backed pre-packed file (e.g. tmpfs huge=always) read-only and pin each 2 MiB-aligned segment."""
+        if self.data or self.pins:
+            raise RuntimeError('load_mmap requires an empty DMASegments')
+        if len(offsets) != len(self.table):
+            raise ValueError(f'expected {len(self.table)} segment offsets, got {len(offsets)}')
+        self.start = time.monotonic()
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            total = os.fstat(fd).st_size
+            buf = mmap.mmap(fd, total, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+        finally:
+            os.close(fd)
+        self.data.append(buf)
+        view = np.frombuffer(buf, np.uint8, 1)
+        base = int(view.ctypes.data)
+        del view
+        for index, (length, file_off) in enumerate(zip(self.table[:, 3].tolist(), offsets)):
+            length, file_off = int(length), int(file_off)
+            size = -(-length//HUGE)*HUGE if length >= HUGE else -(-length//mmap.PAGESIZE)*mmap.PAGESIZE
+            if file_off+size > total:
+                raise EOFError(f'{path}: segment {index} [{file_off}:{file_off+size}] exceeds file size {total}')
+            ptr = base+file_off
+            if length >= HUGE and ptr % HUGE:
+                raise ValueError(f'{path}: segment {index} at {hex(ptr)} is not 2 MiB aligned')
+            self.shift.append((file_off, size))
+            self.table[index, :2] = self._pinned(self.dev, ptr, size, length, index)
+            self.pins.append((ptr, size))
+        self.report()
+
     def also(self, card):
         """Another card reads the same memory. Returns its table: what is pinned has other addresses for each card."""
         if len(self.pins) != len(self.table):
@@ -254,7 +284,7 @@ class DMASegments:
                     head = line.split(None, 1)[0]
                     if '-' in head and not head.endswith(':'):
                         lo, hi = (int(x, 16) for x in head.split('-'))
-                    elif head == 'AnonHugePages:' and any(lo < b and a < hi for a, b in spans):
+                    elif head in ('AnonHugePages:', 'ShmemPmdMapped:') and any(lo < b and a < hi for a, b in spans):
                         huge += int(line.split()[1])
             mode = Path('/sys/kernel/mm/transparent_hugepage/enabled').read_text().strip()
             aligned = sum(p % HUGE == 0 and n % HUGE == 0 for p, n in self.pins)

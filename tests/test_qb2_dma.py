@@ -13,6 +13,7 @@ from rapidtt.nn.moe import BANKS, Load, Shape, UNIT
 from rapidtt.nn.tiers import packed_dir, packed_manifest
 from rapidtt.nn.weights import Live, Often, Weights, Writer
 from rapidtt.weight_dma import DMASegments
+from tools.qb2.dma_cache import populate as populate_cache
 from tools.qb2.pack_dma import pack_weights, plan_segments
 
 
@@ -139,6 +140,27 @@ class DirectLoad(unittest.TestCase):
                                 buf, (shift, _) = seg.data[s_idx], seg.shift[s_idx]
                                 got = np.frombuffer(buf, np.uint8, ref[e].nbytes, shift+s_off)
                                 self.assertTrue(np.array_equal(got, ref[e]), (part, name, e))
+                    finally:
+                        seg.close()
+
+            # Also verify dma_cache populate + DMASegments.load_mmap() matches bit-for-bit.
+            cache_dir, cache_manifest = populate_cache(folder, Path(tmp)/'ram_cache', parts=4)
+            with mock.patch('rapidtt.weight_dma.device_file', return_value='/dev/null'), \
+                 mock.patch('rapidtt.weight_dma._driver', return_value=fake_lib):
+                for part in range(4):
+                    seg = DMASegments(None, fake_card, lengths, 0)
+                    try:
+                        seg.load_mmap(cache_dir/f'part-{part}.bin', cache_manifest['offsets'])
+                        self.assertEqual(len(seg.pins), len(lengths))
+                        for li, (name, _) in enumerate(layers):
+                            load = Load(weights, name, experts, shape)
+                            ref = {e: np.empty(int(units[li, e])*UNIT, np.uint8) for e in range(experts)}
+                            load.each(list(range(experts)), part, 4, None, weights.live, weights.often, dma=ref)
+                            for e in range(experts):
+                                s_idx, s_off = int(spot[li, e, 0]), int(spot[li, e, 1])
+                                file_off, _ = seg.shift[s_idx]
+                                got = np.frombuffer(seg.data[0], np.uint8, ref[e].nbytes, file_off+s_off)
+                                self.assertTrue(np.array_equal(got, ref[e]), ('mmap', part, name, e))
                     finally:
                         seg.close()
 
