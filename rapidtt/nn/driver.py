@@ -406,11 +406,12 @@ class Driver(BatchDriver):
         copied = [l for l in chunks if l.key.marks or starts[l]//BLOCK_TOKENS != fed[l]//BLOCK_TOKENS]
         for l in copied:
             self._settle(l, starts[l], starts[l]+len(chunks[l]), fed[l])
-        if finished or self.later is None or len(ends) < len(self.reqs) or not all(starts.values()):        # a prompt of one token: only now it drafts, too
+        going = [l for l in ends if not l.done]          # who decodes on: the others leave with _retire() below, and are still in self.reqs here
+        if not going or self.later is None or len(going) < len(self.reqs)-len(finished) or not all(starts.values()):        # a prompt of one token: only now it drafts, too
             pass
         else:
-            copies = self._copies(ends)
-            others = [l for l in ends if l not in copies]
+            copies = self._copies(going)
+            others = [l for l in going if l not in copies]
             if self.later and others:
                 entries = self._drafting(others)[0]
                 key = self.model.drafts(len(entries), self.later) if entries else None
@@ -420,19 +421,19 @@ class Driver(BatchDriver):
                     if getattr(self.model.net, 'ngrams', None):   # the first row of each is known before its drafts
                         self.model.net.table.ahead_of((l.seq.tokens, l.generated[-1]) for l in others)
             else:               # nobody waits for the draft model: the next step can begin
-                rows = self._worth(ends, (), self.micro, copies)[1] if copies else {}
+                rows = self._worth(going, (), self.micro, copies)[1] if copies else {}
                 drafts = {l: draft[:rows[l]] for l, draft in copies.items() if rows[l]}
-                more = {l: l.inputs(1)+drafts.get(l, []) for l in ends}
+                more = {l: l.inputs(1)+drafts.get(l, []) for l in going}
                 if self._have_pages(more):
                     clock = time.monotonic()
-                    self.begun = self._begin(more, drafts, ends, clock, self._watch(clock, ends, sum(map(len, more.values()))), {*drafts})
+                    self.begun = self._begin(more, drafts, going, clock, self._watch(clock, going, sum(map(len, more.values()))), {*drafts})
         for l in chunks:
             if l not in copied:
                 self._settle(l, starts[l], starts[l]+len(chunks[l]), fed[l])
         if self.begun:
             for l, start in self.begun.starts.items():
                 self._wrote(int(self.model.slots[l.seq]), start, start+len(self.begun.chunks[l]), start+1)
-            self.later = self._worth(ends, self._drafting(ends)[1], self.micro)[0]
+            self.later = self._worth(going, self._drafting(going)[1], self.micro)[0]
         now = time.monotonic()
         elapsed = now-step.clock
         if people := [self.beat[l] for l in ends if l in self.beat]:
