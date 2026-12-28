@@ -21,7 +21,7 @@ if fuser -s /dev/tenstorrent/{0,1,2,3}; then
     echo "Another process holds a chip" >&2
     exit 1
 fi
-weights=${M5_WEIGHTS:-"$release/merged/often4"}
+weights=${M5_WEIGHTS:-"$release/merged/often4-k48"}
 machine="$RAPIDTT_HOME/qb2.json"
 model=mistral-5-flash:standard           # what this fork runs; config/active.json of the tree names another model
 layout=1x4

@@ -22,6 +22,8 @@ joiner or QuietBox 2 tuning. Compared against the same joined `often4` set on `b
 | Fixed-history verify — width 4 | 122.2 rows/s (32.7 ms · 105 MB/row) | **162.6 rows/s (24.6 ms · 42 MB/row)** | **+33.1%** (−60% PCIe) |
 | Fixed-history verify — width 8 | 160.1 rows/s (50.0 ms · 82 MB/row) | **230.0 rows/s (34.8 ms · 21 MB/row)** | **+43.6%** (−75% PCIe) |
 | Fixed-history verify — width 32 | 196.6 rows/s (162.7 ms · 78 MB/row) | **323.7 rows/s (98.8 ms · 17 MB/row)** | **+64.6%** (−78% PCIe) |
+| `gate --decode 320` — `code` (`d=3`) / `Japanese` (`d=2`) | 86.9 / 104.6 tok/s *(`kept=32`)* | **104.9 / 114.7 tok/s** *(`often4-k48`, coding-cal `kept=48`)* | **+20.7% / +9.7%** |
+| Agentic coding replay — solo `bpe` / 4-stream (`EFFORT=low`, `temp=1`) | 111.9 / 33.5 tok/s · agg 69.0 *(`kept=32`)* | **134.3 / 37.9 tok/s · agg 85.1** *(`kept=48`)* | **+20.0% solo · +13.2% 4-str · +23.3% agg** |
 | Prefill — 2,048 tokens | 844 tok/s | **1,308 tok/s** | **+55.0%** |
 | Prefill — 4,096 tokens | 1,450 tok/s | **2,197 tok/s** | **+51.4%** |
 | Prefill — 8,192 tokens | 2,509 tok/s | **3,529 tok/s** | **+40.6%** |
