@@ -164,6 +164,15 @@ class DirectLoad(unittest.TestCase):
                     finally:
                         seg.close()
 
+            # Removing raw expert .bin files must still let packed_manifest() match on all hashes.
+            for raw in folder.glob('*.bin'):
+                raw.unlink()
+            pruned = packed_manifest(folder, [n for n, _ in layers], units, spot, lengths, weights.often.kept, unit_bytes, 4)
+            self.assertEqual(pruned['files'], {})
+            for k in pruned:
+                if k != 'files':
+                    self.assertEqual(manifest[k], pruned[k], k)
+
 
 if __name__ == '__main__':
     unittest.main()

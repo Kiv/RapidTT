@@ -363,7 +363,7 @@ def packed_manifest(folder, names, units, spot, lengths, kept, unit, parts, alig
         'often_sha256': _sha256_file(folder/'often.npz'),
         'units_sha256': hashlib.sha256(np.ascontiguousarray(units, '<u4').tobytes()).hexdigest(),
         'spot_sha256': hashlib.sha256(np.ascontiguousarray(spot, '<i8').tobytes()).hexdigest(),
-        'files': {f: (folder/f'{f}.bin').stat().st_size for f in files},
+        'files': {f: (folder/f'{f}.bin').stat().st_size for f in files if (folder/f'{f}.bin').exists()},
     }
 
 
@@ -462,7 +462,8 @@ class Homes:
             except (OSError, KeyError, ValueError) as exc:
                 print(f'weight_dma: ignoring {manifest_path} ({exc!r})', file=sys.stderr, flush=True)
                 continue
-            diff = [k for k in expected if found.get(k) != expected[k]]
+            diff = [k for k in expected if (found.get(k) != expected[k] if k != 'files' else
+                    any(found.get('files', {}).get(f) != sz for f, sz in expected['files'].items()))]
             if diff:
                 print(f'weight_dma: {base} manifest mismatch on {diff}; skipping', file=sys.stderr, flush=True)
                 continue
