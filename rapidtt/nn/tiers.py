@@ -35,7 +35,11 @@ there as well: the encoder takes them back when an image comes, and keeps them f
 """
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
 import os
+from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,11 +47,14 @@ import numpy as np
 from ..aside import Aside
 from ..placement import host_free
 from ..spec import MACHINE
-from ..weight_dma import DMASegments, HUGE
+from ..weight_dma import DMASegments, HUGE, forget
 from .launch import Kept, Launch
 from .moe import BANKS, near, pages, store
 from .rows import NONE, STEP, everywhere
 from .weights import TILE_BYTES
+
+PACKED_VERSION = 1
+PACKED_ALIGN = 4096
 
 SPARE = 18 << 30                    # bytes of the RAM that MACHINE says is free: they are for the process, and the experts of a layer on their way
 SEGMENT = 1 << 30                   # bytes that are pinned together at most
@@ -278,11 +285,55 @@ def homes(cards, weights, layers, used=None, reserve=1536 << 20, chunks=False):
                           f'config/machines/{MACHINE.name}.json says {MACHINE.ram_gib} GiB')
     often = getattr(weights, 'often', None)
     return Homes(cards, plan(used, how.stay), 0 if parts < cards.n else places, most, how.readers, spare, plan(used, how.never), units=units, rooms=rooms,
-                 live=sizes.of(parts), often=often if often and often.shares == parts else None)
+                 live=sizes.of(parts), often=often if often and often.shares == parts else None, names=[n for n, _ in layers])
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def packed_dir(folder, parts):
+    return Path(folder)/f'dma_p{parts}'
+
+
+def packed_offsets(lengths, align=PACKED_ALIGN):
+    offsets, at = [], 0
+    for length in lengths:
+        offsets.append(at)
+        at += -(-int(length)//align)*align
+    return offsets, at
+
+
+def packed_manifest(folder, names, units, spot, lengths, kept, unit, parts, align=PACKED_ALIGN):
+    folder = Path(folder)
+    offsets, total = packed_offsets(lengths, align)
+    index = json.loads((folder/'index.json').read_text())
+    files = sorted({index['tensors'][f'{n}.{m}']['file'] for n in names for m in ('up', 'down')})
+    return {
+        'version': PACKED_VERSION,
+        'parts': int(parts),
+        'kept': int(kept),
+        'unit': int(unit),
+        'align': int(align),
+        'layers': list(names),
+        'lengths': [int(x) for x in lengths],
+        'offsets': offsets,
+        'total_bytes': total,
+        'index_sha256': _sha256_file(folder/'index.json'),
+        'live_sha256': _sha256_file(folder/'live.npz'),
+        'often_sha256': _sha256_file(folder/'often.npz'),
+        'units_sha256': hashlib.sha256(np.ascontiguousarray(units, '<u4').tobytes()).hexdigest(),
+        'spot_sha256': hashlib.sha256(np.ascontiguousarray(spot, '<i8').tobytes()).hexdigest(),
+        'files': {f: (folder/f'{f}.bin').stat().st_size for f in files},
+    }
 
 
 class Homes:
-    def __init__(self, cards, stay, places, most, readers=(0,), spare=0, never=None, units=None, rooms=None, live=None, often=None):
+    def __init__(self, cards, stay, places, most, readers=(0,), spare=0, never=None, units=None, rooms=None, live=None, often=None, names=None):
         """stay: for every layer the experts that do. places: for others, besides those in the memory of what stays on other cards: so many, or so many of each kind.
         most: experts of a step in a layer. readers: for every card which part of the experts in RAM it reads, or None. spare: so many of the places are
         for chunks. The others have to be enough for a layer and `most`: a step can come while a chunk keeps all experts of its layer there, and the cores
@@ -294,7 +345,8 @@ class Homes:
         if len(readers) != cards.n:
             raise ValueError(f'readers names {len(readers)} cards, there are {cards.n}')
         self.cards, self.stay, self.extra, self.most, self.readers, self.spare = cards, stay, places, most, readers, spare
-        self.units, self.rooms, self.live, self.often = units, rooms, live, often
+        self.units, self.rooms, self.live, self.often, self.names = units, rooms, live, often, list(names) if names is not None else None
+        self._packed = False
         self.parts = len([r for r in readers if r is not None])
         self.keepers = [i for i, r in enumerate(readers) if r is None] or list(range(cards.n))
         if len(self.keepers) != self.parts:
@@ -344,16 +396,55 @@ class Homes:
             self.spot[layer, e] = len(self.lengths)-1, self.lengths[-1]
             self.lengths[-1] += size
 
+    def _load_packed(self, load):
+        """Load pre-packed per-part host DMA images directly if present and verified."""
+        if (os.environ.get('RAPIDTT_DMA_PACKED', '1') == '0' or any(self.stay) or not self.there.all() or
+                not self.names or not self.live or not self.often or not load.sparse or load.up != 576 or
+                load.shape.gated or len(self.mine) != self.parts or any(self.readers[i] is None for i in self.mine)):
+            return False
+        folder = getattr(load.weights, 'folder', None)
+        if not folder:
+            return False
+        base = packed_dir(folder, self.parts)
+        manifest_path = base/'manifest.json'
+        if not manifest_path.exists():
+            return False
+        try:
+            found = json.loads(manifest_path.read_text())
+            expected = packed_manifest(folder, self.names, self.units, self.spot, self.lengths, self.often.kept, self.unit, self.parts)
+        except (OSError, KeyError, ValueError) as exc:
+            print(f'weight_dma: ignoring {manifest_path} ({exc!r}); using live repack', file=sys.stderr, flush=True)
+            return False
+        diff = [k for k in expected if found.get(k) != expected[k]]
+        if diff:
+            print(f'weight_dma: packed {base.name} manifest mismatch on {diff}; using live repack', file=sys.stderr, flush=True)
+            return False
+        jobs = [(i, self.readers[i], base/f'part-{self.readers[i]}.bin') for i in self.mine]
+        for _, _, path in jobs:
+            if not path.is_file() or path.stat().st_size != expected['total_bytes']:
+                print(f'weight_dma: missing or truncated {path}; using live repack', file=sys.stderr, flush=True)
+                return False
+        forget(folder)
+        for reader, _, _ in jobs:
+            self.memory[reader] = DMASegments(self.cards.tt, self._device(reader), self.lengths, 0)
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [pool.submit(self.memory[reader].load_file, path, expected['offsets'], align=expected['align'])
+                       for reader, _, path in jobs]
+            for f in futures:
+                f.result()
+        return True
+
     def keep(self, load):
         """The experts of the next layer. load: moe.Load. Returns the tensor with those that stay, None if there are none, and [cards, experts, 2]: address and units of
         each. For one that comes from RAM the address is NONE, or if cards exchange experts what nn_carry.hpp says."""
         cards, layer, experts, held = self.cards, len(self.away), load.count, None
         if not layer:
             self._plan(load)
+            self._packed = self._load_packed(load)
         units, kind, stay = self.units[layer], self.kind[layer], sorted(self.stay[layer])
         gone, first = sorted(set(range(experts))-set(stay)), np.cumsum([0, *self.rooms[kind[stay]]*load.pages]).tolist()        # the first page of everybody who stays
         where, pages, begin = np.zeros((cards.n, experts, 2), '<u4'), {}, dict(zip(stay, first))
-        for part in {self.readers[i] if self.readers[i] is not None else self.keepers.index(i) for i in self.mine}:
+        for part in () if self._packed else {self.readers[i] if self.readers[i] is not None else self.keepers.index(i) for i in self.mine}:
             keeper, reader = (next((i for i in self.mine if some(i) == part), None) for some in (
                 lambda i: self.keepers.index(i) if i in self.keepers else None, lambda i: self.readers[i]))
             if stay and keeper is not None:

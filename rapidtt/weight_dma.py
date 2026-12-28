@@ -6,6 +6,7 @@ The reader issues wide PCIe transactions with separate DMA and XY fields.
 """
 from concurrent.futures import ThreadPoolExecutor
 import ctypes as c
+import errno
 import mmap
 import os
 from pathlib import Path
@@ -162,6 +163,63 @@ class DMASegments:
         self.pins.append((ptr, size))
         if len(self.pins) == len(self.table):
             self.report()
+
+    def load_file(self, path, offsets, *, align=4096, chunk=PIECE):
+        """Read all pre-packed segments sequentially into 2 MiB-aligned anonymous RAM and pin each for this card."""
+        if self.data or self.pins:
+            raise RuntimeError('load_file requires an empty DMASegments')
+        if len(offsets) != len(self.table):
+            raise ValueError(f'expected {len(self.table)} segment offsets, got {len(offsets)}')
+        self.start = time.monotonic()
+        direct = bool(getattr(os, 'O_DIRECT', 0))
+        try:
+            fd = os.open(path, os.O_RDONLY | (os.O_DIRECT if direct else 0))
+        except OSError as exc:
+            if not direct or exc.errno != errno.EINVAL:
+                raise
+            direct = False
+            fd = os.open(path, os.O_RDONLY)
+        try:
+            for index, (length, file_off) in enumerate(zip(self.table[:, 3].tolist(), offsets)):
+                length = int(length)
+                if length >= HUGE:
+                    size = -(-length//HUGE)*HUGE
+                    buf = mmap.mmap(-1, size+HUGE, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+                    shift = -c.addressof(c.c_char.from_buffer(buf)) % HUGE
+                    try:
+                        buf.madvise(mmap.MADV_HUGEPAGE, shift, size)
+                    except (AttributeError, OSError):
+                        pass
+                else:
+                    size = -(-length//mmap.PAGESIZE)*mmap.PAGESIZE
+                    buf, shift = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS), 0
+                self.data.append(buf)
+                self.shift.append((shift, size))
+                read_len = -(-length//align)*align if direct else length
+                if read_len > size:
+                    raise ValueError(f'segment {index} aligned read {read_len} exceeds mapped size {size}')
+                mv = memoryview(buf)[shift:shift+read_len]
+                try:
+                    done = 0
+                    while done < read_len:
+                        step = min(chunk, read_len-done)
+                        n = os.preadv(fd, [mv[done:done+step]], file_off+done)
+                        if n <= 0:
+                            raise EOFError(f'{path}: short read in segment {index} at {done}/{read_len}')
+                        done += n
+                finally:
+                    mv.release()
+                if not direct and hasattr(os, 'posix_fadvise'):
+                    os.posix_fadvise(fd, file_off, read_len, os.POSIX_FADV_DONTNEED)
+                # Populate every remaining tail page privately before read-only pinning.
+                if size > length:
+                    buf[shift+length:shift+size] = bytes(size-length)
+                ptr = c.addressof(c.c_char.from_buffer(buf))+shift
+                self.table[index, :2] = self._pinned(self.dev, ptr, size, length, index)
+                self.pins.append((ptr, size))
+        finally:
+            os.close(fd)
+        self.report()
 
     def also(self, card):
         """Another card reads the same memory. Returns its table: what is pinned has other addresses for each card."""

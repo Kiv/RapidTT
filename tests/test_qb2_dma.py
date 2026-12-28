@@ -1,11 +1,19 @@
 """The direct host image must be byte-identical to the two-stage loader."""
+import ctypes as c
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
 from rapidtt.nn.moe import BANKS, Load, Shape, UNIT
-from rapidtt.nn.weights import Live, Often
+from rapidtt.nn.tiers import packed_dir, packed_manifest
+from rapidtt.nn.weights import Live, Often, Weights, Writer
+from rapidtt.weight_dma import DMASegments
+from tools.qb2.pack_dma import pack_weights, plan_segments
 
 
 class DirectLoad(unittest.TestCase):
@@ -64,6 +72,75 @@ class DirectLoad(unittest.TestCase):
         marks.file['e.often.1'][1] = 0
         with self.assertRaisesRegex(ValueError, 'row marks'):
             self.load.each([0], 1, 4, None, self.live, marks, dma=dma)
+
+    def test_pack_dma_and_load_file_bitwise_equal(self):
+        rng = np.random.default_rng(7)
+        inner, width, experts = 2048, 768, 3
+        shape = Shape(5632, experts, 1, inner, width, gated=False, activation='relu2')
+        layers = [('layers.0.mlp', shape), ('layers.1.mlp', shape)]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)/'set'
+            w = Writer(folder, about={'model': 'test'})
+            for name, _ in layers:
+                for suffix, dims in (('up', (width*experts, inner)), ('down', (inner*experts, width))):
+                    tiles = rng.integers(0, 256, (dims[0]//32*dims[1]//32, 576), np.uint8)
+                    tiles[:, :64] = rng.integers(110, 127, tiles[:, :64].shape)
+                    w.add_tiles(f'{name}.{suffix}', tiles, dims, 'mxfp4', file=name.replace('.', '-'))
+            w.close()
+
+            whole = inner//32//shape.columns//4
+            length = 32*shape.columns
+            live_arrays = {'shares': np.array(4), 'whole': np.array(whole)}
+            often_arrays = {'shares': np.array(4)}
+            for li, (name, _) in enumerate(layers):
+                sizes = np.array([whole, whole-1, whole-2 if li else whole], np.uint8)
+                live_arrays[f'{name}.units'] = sizes
+                often_arrays[f'{name}.units'] = sizes
+                for p in range(4):
+                    slots = np.concatenate([rng.permutation(512)[:int(n)*length] for n in sizes if n < whole]).astype('<u2')
+                    live_arrays[f'{name}.slots.{p}'] = slots
+                    marks = rng.random((int(sizes.sum()), length)).argsort(1) < 32
+                    often_arrays[f'{name}.often.{p}'] = np.packbits(marks, 1, bitorder='little')
+            np.savez(folder/'live.npz', **live_arrays)
+            np.savez(folder/'often.npz', **often_arrays)
+
+            out_dir, manifest = pack_weights(folder, layers, parts=4, verify=True)
+            self.assertEqual(out_dir, packed_dir(folder, 4))
+
+            # Verify DMASegments.load_file loads the exact same bytes as live Load.each().
+            weights = Weights(folder)
+            units = np.stack([weights.live.units(n) for n, _ in layers]).astype(int)
+            first_load = Load(weights, layers[0][0], experts, shape)
+            unit_bytes = first_load.pages//BANKS*first_load.bytes
+            spot, lengths = plan_segments(units, unit_bytes)
+            expected = packed_manifest(folder, [n for n, _ in layers], units, spot, lengths, weights.often.kept, unit_bytes, 4)
+            self.assertEqual(manifest, expected)
+
+            fake_lib = SimpleNamespace(
+                tt_device_open=lambda path, dev, flags: 0,
+                tt_pin_pages=lambda dev, ptr, size, ro, dma, _: (setattr(dma._obj, 'value', 0x10000000), 0)[1],
+                tt_unpin_pages=lambda dev, ptr, size: 0,
+                tt_device_close=lambda dev: 0,
+            )
+            fake_card = SimpleNamespace(get_device_ids=lambda: [0])
+            with mock.patch('rapidtt.weight_dma.device_file', return_value='/dev/null'), \
+                 mock.patch('rapidtt.weight_dma._driver', return_value=fake_lib):
+                for part in range(4):
+                    seg = DMASegments(None, fake_card, lengths, 0)
+                    try:
+                        seg.load_file(out_dir/f'part-{part}.bin', manifest['offsets'], align=manifest['align'])
+                        self.assertEqual(len(seg.pins), len(lengths))
+                        for li, (name, _) in enumerate(layers):
+                            load = Load(weights, name, experts, shape)
+                            ref = {e: np.empty(int(units[li, e])*UNIT, np.uint8) for e in range(experts)}
+                            load.each(list(range(experts)), part, 4, None, weights.live, weights.often, dma=ref)
+                            for e in range(experts):
+                                s_idx, s_off = int(spot[li, e, 0]), int(spot[li, e, 1])
+                                buf, (shift, _) = seg.data[s_idx], seg.shift[s_idx]
+                                got = np.frombuffer(buf, np.uint8, ref[e].nbytes, shift+s_off)
+                                self.assertTrue(np.array_equal(got, ref[e]), (part, name, e))
+                    finally:
+                        seg.close()
 
 
 if __name__ == '__main__':
