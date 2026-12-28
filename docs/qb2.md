@@ -11,11 +11,13 @@ joiner or QuietBox 2 tuning. Compared against the same joined `often4` set on `b
 
 | Metric | Upstream `b942b19` (joined `often4`) | This fork (`qbox`) | Delta |
 |---|---:|---:|---:|
-| Warm weight load (`loaded in`) | 137.5 s *(DMA 109 s/card)* | **97.3 s** *(DMA 77 s/card)* | **−29%** (−40 s) |
-| Warm server ready (kernel cache hot) | 162.2 s | **133.1 s** | **−18%** (−29 s) |
-| HTTP decode — `code` (temp 0) | 74.3–76.3 tok/s · TTFT 1.00 s | **95.7 tok/s · TTFT 0.60 s** | **+28.9% tps · −40% TTFT** |
-| HTTP decode — `Japanese` (temp 0) | 102.4–116.8 tok/s · TTFT 0.79 s | **123.8 tok/s · TTFT 0.50 s** | **+6.1% tps · −37% TTFT** |
-| HTTP decode — 2-prompt mean | 95.5 tok/s *(T0)* / 92.4 *(2-trial)* | **109.8 tok/s** *(T0)* | **+14.9% / +18.8%** |
+| Weight DMA load (`weight_dma`) | 109 s *(live repack)* | **36.8 s** *(pre-packed `O_DIRECT`)* / **0.5 s** *(warm `/mnt/dma_cache`)* | **−66% / −99.5%** |
+| Engine ready (`gate`, kernel cache hot) | 130.3 s *(direct repack)* | **75.7 s** *(cold NVMe)* / **38.7 s** *(warm `/mnt/dma_cache`)* | **−42% / −70% (3.37×)** |
+| Server ready (`serve`, 1M KV pool, kernel cache hot) | 162.2 s | **43–46 s** *(warm `/mnt/dma_cache`, `loaded in 16–17 s`)* | **−72% (−116 s)** |
+| HTTP decode — `code` (temp 0, 1M KV pool) | 74.3–76.3 tok/s · TTFT 1.00 s | **94.9–102.1 tok/s · TTFT 0.54–0.59 s** | **+26%–+35% tps · −41% TTFT** |
+| HTTP decode — `Japanese` (temp 0, 1M KV pool) | 102.4–116.8 tok/s · TTFT 0.79 s | **115.6–116.9 tok/s · TTFT 0.50–0.51 s** | **−36% TTFT** |
+| HTTP decode — 2-prompt mean (`pair --rounds 2`) | 95.5 tok/s *(T0)* / 92.4 *(2-trial)* | **105.9–108.8 tok/s** *(1M KV pool, `--batch=4`)* | **+14%–+18%** |
+| Long-context lookup (`1×4` solo DSpark, 32k / 64k / 98k) | 127.6 / 147.2 / 168.6 µs/layer | **107.3 / 119.1 / 132.7 µs/layer** *(0% reg on `1×1`)* | **−15.9% / −19.1% / −21.3%** |
 | Fixed-history verify — width 1 | 52.5 rows/s (19.0 ms · 244 MB/row) | **69.1 rows/s (14.5 ms · 92 MB/row)** | **+31.6%** (−62% PCIe) |
 | Fixed-history verify — width 4 | 122.2 rows/s (32.7 ms · 105 MB/row) | **162.6 rows/s (24.6 ms · 42 MB/row)** | **+33.1%** (−60% PCIe) |
 | Fixed-history verify — width 8 | 160.1 rows/s (50.0 ms · 82 MB/row) | **230.0 rows/s (34.8 ms · 21 MB/row)** | **+43.6%** (−75% PCIe) |
@@ -34,6 +36,23 @@ Where the speedups come from:
   sparse experts straight into the final pinned host DMA layout, cutting host weight-load time by
   29% with byte-identical output (`tests/test_qb2_dma.py`).
 
+- **Pre-packed per-card `O_DIRECT` DMA loader + optional `tmpfs huge=always` RAM cache**
+  (`rapidtt/weight_dma.py`, `rapidtt/nn/tiers.py`, `tools/qb2/pack_dma.py`,
+  `tools/qb2/dma_cache.py`, `tests/test_qb2_dma.py`): packs the 4 per-card MXFP4 DMA images once
+  with SHA-256 verification and reads them at 5.42 GB/s (98.5% NVMe peak, 100% 2 MiB THP), or
+  `MAP_SHARED` maps them from `/mnt/dma_cache` in **0.5 s** (100% `ShmemPmdMapped`).
+- **Lean `Program.record()` + cached trace placement** (`rapidtt/nn/engine.py`, `native/places.cpp`):
+  skips redundant replay timing during step/draft recording and caches the deterministic simulated
+  annealing kernel placement in `$TT_METAL_CACHE_DIR/rapidtt_places/` (`record`: `20.9 → 10.7 s`).
+- **Long-context row-scaled `Lookup.choose()` split** (`rapidtt/kernels/nn_lookup_choose.hpp`):
+  replaces `(r.n < 4 || r.position(0)+1 < 32*NN_DIVIDE)` with `r.n*(r.position(0)+1) < 32*NN_DIVIDE`
+  (keeping `NN_DIVIDE=3072`), cutting `1×4` solo DSpark lookup latency **−15.9% / −19.1% / −21.3%**
+  at 32k / 64k / 98k with zero regression on `1×1` and bit-identical outputs.
+- **Surviving-stream ahead-draft & QB2 serving defaults** (`rapidtt/nn/driver.py`, `qb2/run`):
+  launches ahead-draft/early-step for surviving streams when another finishes; `qb2/run serve` uses
+  the auto **1,044,480-token (255-page) KV pool** (unused pages dynamically lent to `Homes`),
+  `--batch=4`, `--kv-offload-gb=12`, `--radix-snapshot-gb=4`, `--restore-reasoning`, and
+  `--loop-guard think`.
 - **Guard `draft_multi_ahead` at KV page boundaries** (`rapidtt/nn/driver.py`,
   `tests/test_nn_engine.py`): `Driver._finish()` previously launched `draft_multi_ahead` without
   checking `_have_pages()`, allowing Mistral 5 Flash's paged draft block to index
