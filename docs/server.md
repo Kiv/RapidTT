@@ -348,7 +348,11 @@ The thinking guards on DeepSeek-V4.1-1214:
 
 * **A wrong request is a 400** that says where: `messages[1].tool_calls[0]: expected function.name`. A text that a client has cut
   inside an emoji is taken, with U+FFFD for the half that is left.
-* **Eight requests at a time.** More wait in the order of their arrival (`priority` reorders them).
+* **Eight requests at a time.** More wait in the order of their arrival (`priority` reorders them). With the engine started with
+  `--priority-scheduling`, a request carries its priority in the `X-RapidTT-Priority` header (it overrides the body's `priority` field):
+  a higher priority reads its prompt before lower ones waiting, suspends lower-priority answers when the batch is full (their KV moves
+  to host RAM, or is recomputed on resume), and resumes before them. A request that sets neither header nor field is background (0).
+  Equal priorities never suspend each other. Off by default: requests then run in arrival order, as above.
 * **Prompts and images are read one after the other.** Those who are being answered go on meanwhile, but slower. While one person has 16,000 tokens
   read, four others together keep 40 to 60 % of their speed with DeepSeek V4.1, 25 to 50 % with Mistral 5, 30 to 45 % with Muse Glimmer and
   20 to 30 % with Qwen4, and none of them waits longer than 0.4 s for what comes next. The reading takes longer, too: 9 s on four cards instead

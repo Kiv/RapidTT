@@ -109,9 +109,10 @@ class Wire(unittest.TestCase):
     def test_decision(self):
         """From rank 1 to rank 0 with the requests that begin."""
         admits = [(dict(id='a', others=self.OTHER), [1, 2, 3], {}), (dict(id='b'), [4], {})]
-        head, payload = batch_driver.pack_decision(7, 0, admits, ['c'], [('d', 8)])
+        head, payload = batch_driver.pack_decision(7, 0, admits, ['c'], [('d', 8)], ['e'])
         flags, *counts, words = batch_driver.unpack_header(head, 7)
-        self.assertEqual(batch_driver.unpack_payload(payload, *counts), ([(h, p) for h, p, _ in admits], ['c'], [('d', 8)]))
+        self.assertEqual(batch_driver.unpack_payload(payload, *counts),
+                         ([(h, p) for h, p, _ in admits], ['c'], [('d', 8)], ['e']))
         self.assertEqual(admits[0][0]['others'], self.OTHER)
 
 

@@ -177,20 +177,22 @@ class BatchControl(ControlSource):
         return self.fd is not None and bool(select.select([self.fd], [], [], 0)[0])
 
 
-def pack_decision(counter, flags, admits, stops, outs):
-    """(16-word header, payload bytes). admits: [(header, prompt, pixels)], stops: [id], outs: [(id, token)]."""
+def pack_decision(counter, flags, admits, stops, outs, preempts=()):
+    """(16-word header, payload bytes). admits: [(header, prompt, pixels)], stops: [id], outs: [(id, token)],
+    preempts: [id] (requests rank 1 suspends for a waiting request of higher priority)."""
     heads, texts = [], []               # behind every prompt the other texts from which its reply may copy: worker_proto.py
     for h, p, _ in admits:
         others = h.get('others', ())
         heads.append([dict(h, others=[len(t) for t in others]) if others else h, len(p)])
         texts += [np.asarray(t, '<i4') for t in (p, *others)]
-    meta = json.dumps({'a': heads, 's': list(stops), 'o': [[i, int(t)] for i, t in outs]}, separators=(',', ':'), sort_keys=True).encode()
+    meta = json.dumps({'a': heads, 's': list(stops), 'o': [[i, int(t)] for i, t in outs],
+                       'p': list(preempts)}, separators=(',', ':'), sort_keys=True).encode()
     meta += b' ' * (-len(meta) % 4)
     prompts = np.concatenate(texts) if texts else np.zeros(0, '<i4')
-    payload = struct.pack('<I', len(meta)) + meta + prompts.tobytes() if (admits or stops or outs) else b''
+    payload = struct.pack('<I', len(meta)) + meta + prompts.tobytes() if (admits or stops or outs or preempts) else b''
     w = np.zeros(16, '<u4')
-    w[0], w[1], w[2], w[3], w[4], w[5], w[6] = (MAGIC, counter & 0xffffffff, flags, len(admits), len(stops),
-                                                len(outs), len(payload) // 4)
+    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7] = (MAGIC, counter & 0xffffffff, flags, len(admits), len(stops),
+                                                      len(outs), len(payload) // 4, len(preempts))
     return w.tobytes(), payload
 
 
@@ -198,14 +200,14 @@ def unpack_header(data, counter):
     w = np.frombuffer(bytes(data), '<u4')
     if len(w) != 16 or int(w[0]) != MAGIC or int(w[1]) != counter & 0xffffffff:
         raise ProtocolError('out-of-sequence batch decision')
-    return int(w[2]), int(w[3]), int(w[4]), int(w[5]), int(w[6])
+    return int(w[2]), int(w[3]), int(w[4]), int(w[5]), int(w[7]), int(w[6])
 
 
-def unpack_payload(payload, n_admit, n_stop, n_out):
+def unpack_payload(payload, n_admit, n_stop, n_out, n_preempt):
     if not payload:
-        if n_admit or n_stop or n_out:
+        if n_admit or n_stop or n_out or n_preempt:
             raise ProtocolError('missing batch decision payload')
-        return [], [], []
+        return [], [], [], []
     (size,) = struct.unpack_from('<I', payload)
     meta = json.loads(bytes(payload[4:4+size]))
     ids = np.frombuffer(bytes(payload[4+size:]), '<i4')
@@ -217,9 +219,10 @@ def unpack_payload(payload, n_admit, n_stop, n_out):
             others.append(ids[off:off+k].tolist())
             off += k
         admits.append((dict(header, others=others) if others else header, prompt))
-    if off != len(ids) or (len(admits), len(meta['s']), len(meta['o'])) != (n_admit, n_stop, n_out):
+    preempts = list(meta.get('p', ()))
+    if off != len(ids) or (len(admits), len(meta['s']), len(meta['o']), len(preempts)) != (n_admit, n_stop, n_out, n_preempt):
         raise ProtocolError('inconsistent batch decision payload')
-    return admits, list(meta['s']), [(i, int(t)) for i, t in meta['o']]
+    return admits, list(meta['s']), [(i, int(t)) for i, t in meta['o']], preempts
 
 
 def send_pixels(link, header, pixels):
@@ -250,11 +253,12 @@ class Request:
     long as a chunk does, and the rest behind it."""
     __slots__ = ('rid', 'prompt', 'count', 'mode', 'params', 'stop_ids', 'live', 'sampler', 'started', 'ttft',
                  'blocks', 'last_t', 'pending', 'prefill_s', 'next_draft', 'admit_seq', 'cache_ok', 'radix_wait', 'copies', 'others',
-                 'images', 'images_end', 'waited', 'chunks', 'chunks_s', 'copies_s', 'others_s', 'cooled_s', 'sent')
+                 'images', 'images_end', 'waited', 'chunks', 'chunks_s', 'copies_s', 'others_s', 'cooled_s', 'sent', 'priority')
 
-    def __init__(self, rid, prompt, count, mode, params, stop_ids, seq, rank, images=()):
+    def __init__(self, rid, prompt, count, mode, params, stop_ids, seq, rank, images=(), priority=0):
         self.rid, self.prompt, self.count, self.mode, self.params = rid, prompt, count, mode, params
         self.stop_ids = stop_ids
+        self.priority = priority                            # higher runs first and preempts lower, with --priority-scheduling
         self.images = images                                    # [(first position, the one behind the last)]
         self.images_end = images[-1][1] if images else 0        # from here on the prompt is text
         self.live = batch_sched.Live(self, prompt, count, seq, eos=not params.ignore_eos)
@@ -298,9 +302,11 @@ class BatchDriver(Driver):
 
     def __init__(self, model, link, *, max_batch=8, control=None, dspark_multi=False,
                  kv_offload_gb=0.0, kv_offload_min_tokens=512, kv_offload=None,
-                 radix_cache=True, radix_snapshot_gb: float = 4.0, chunked_prefill=None, **kw):
+                 radix_cache=True, radix_snapshot_gb: float = 4.0, chunked_prefill=None,
+                 priority_scheduling=False, **kw):
         self.micro, self.max_rows = model.micro, model.max_rows
         super().__init__(model, link, control=control if control is not None else BatchControl(None), **kw)
+        self.priority_scheduling = bool(priority_scheduling)
         self.paged_kv = pool = model.paged_kv
         self._slots = slots = model.slot_count
         # Positions of one request, whoever holds the pages now.
@@ -403,6 +409,7 @@ class BatchDriver(Driver):
         info = super().info()
         info.update(context=self._limit, batch=self.max_batch, kv_slots=self._slots,
                     dspark_solo=self._dspark, dspark_multi=self.dspark_multi,
+                    priority_scheduling=self.priority_scheduling,
                     chunked_prefill=self.chunked_prefill is not None, chunks_read=self.chunks_read)
         if self.kv_offload is not None:
             info['kv_offload'] = self.kv_offload.stats()
@@ -482,10 +489,11 @@ class BatchDriver(Driver):
                 td.check_stop()
             if self._profile:
                 tick = time.monotonic()
-            flags, admits, stops, outs = self.decide()
+            flags, admits, stops, outs, preempts = self.decide()
             if self._profile:
                 self._decision_ms = (time.monotonic() - tick) * 1000
             self.apply_outs(outs)
+            self.apply_preempts(preempts)      # frees the slots the admits of this decision counted on
             self.admit(admits)
             self.apply_stops(stops)      # also requests stopped before their first step (admitted, then stopped)
             if flags & FLAG_IDLE:
@@ -515,7 +523,7 @@ class BatchDriver(Driver):
         if self._agreed:                # and the cards compute the next step already
             self._agreed = False
             self._tell()
-            return 0, [], [], []
+            return 0, [], [], [], []
         if self.rank == HEAD:
             ctl = self.control
             if not self.reqs and not self.swapped and not self.backlog:
@@ -529,16 +537,29 @@ class BatchDriver(Driver):
                     self.backlog.append(ctl.requests.popleft())
             else:
                 ctl._drain()
+            if self.priority_scheduling and self.backlog:
+                # Higher priority first; the sort is stable, so a tier keeps its arrival order.
+                self.backlog = deque(sorted(self.backlog, key=lambda item: -item[0].get('priority', 0)))
             stops = [rid for rid in self.reqs if ctl.should_stop(rid) or self.teardown.stop_requested]
             # Requests stopped before admission are admitted and stopped in the same tick (a 'done' event).
             free = self.max_batch - (len(self.reqs) - len(stops))
+            preempts = []
+            if self.priority_scheduling and self.paged_kv is not None and self.backlog and free <= 0:
+                # The batch is full: suspend the lowest-priority requests so a waiting higher-priority one fits.
+                preempts = self._priority_victims(stops, free)
+                free += len(preempts)
             if self.paged_kv is not None and self.reqs and self.backlog:
                 # Do not admit a fresh row just to suspend it at position zero.
                 free = min(free, self._available_pages())
             stops.extend(s['rid'] for s in self.swapped
                          if ctl.should_stop(s['rid']) or self.teardown.stop_requested)
             admits = []
-            while self.backlog and not self.swapped and len(admits) < max(0, free):
+            while self.backlog and len(admits) < max(0, free):
+                if self.swapped and (not self.priority_scheduling
+                                     or any(s['req'].priority >= self.backlog[0][0].get('priority', 0)
+                                            for s in self.swapped)):
+                    # Suspended requests resume before new ones arrive, unless the new one outranks all of them.
+                    break
                 admits.append(self.backlog.popleft())
             for header, *_ in admits:
                 rid = header.get('id')
@@ -552,20 +573,39 @@ class BatchDriver(Driver):
             self._backlog_pending = bool(self.backlog)
             if self._backlog_pending:
                 flags |= FLAG_BACKLOG
-            head, payload = pack_decision(counter, flags, admits, stops, outs)
+            head, payload = pack_decision(counter, flags, admits, stops, outs, preempts)
             self.link.send(IDS, BATCH_DECISION, 16, head)
             if payload:
                 self.link.send(IDS, BATCH_PAYLOAD, len(payload)//4, payload)
             for header, _, pixels in admits:
                 send_pixels(self.link, header, pixels)
             self._tell()
-            return flags, admits, stops, outs
+            return flags, admits, stops, outs, preempts
         head = self.link.recv(IDS, BATCH_DECISION, 16, 64)
-        flags, n_admit, n_stop, n_out, words = unpack_header(head, counter)
+        flags, n_admit, n_stop, n_out, n_preempt, words = unpack_header(head, counter)
         self._backlog_pending = bool(flags & FLAG_BACKLOG)
         payload = self.link.recv(IDS, BATCH_PAYLOAD, words, 4*words) if words else b''
-        admits, stops, outs = unpack_payload(payload, n_admit, n_stop, n_out)
-        return flags, [(header, prompt, recv_pixels(self.link, header)) for header, prompt in admits], stops, outs
+        admits, stops, outs, preempts = unpack_payload(payload, n_admit, n_stop, n_out, n_preempt)
+        return (flags, [(header, prompt, recv_pixels(self.link, header)) for header, prompt in admits],
+                stops, outs, preempts)
+
+    def _priority_victims(self, stops, free):
+        """Rank 1 only: the rids to suspend so a waiting request of higher priority gets a slot. The lowest
+        priority goes first, and within a tier the newest (least invested). A request with no unfed token
+        cannot be suspended (_preempt), neither can one this decision stops, nor the one whose prompt is
+        being read in chunks (shielded, as in _ensure_pages)."""
+        out, taken = [], set(stops)
+        reading = self._reading.req.rid if self._reading is not None else None
+        while self.backlog and free + len(out) <= 0:
+            head = self.backlog[0][0].get('priority', 0)
+            candidates = [r for r in self.reqs.values()
+                          if r.rid not in taken and r.rid != reading and r.priority < head and r.live.pending >= 1]
+            if not candidates:
+                break
+            victim = min(candidates, key=lambda r: (r.priority, -r.admit_seq, r.rid))
+            taken.add(victim.rid)
+            out.append(victim.rid)
+        return out
 
     def _inflight_radix_leader(self, req, cached):
         """Choose the oldest producer that can improve on every restorable hit."""
@@ -623,6 +663,9 @@ class BatchDriver(Driver):
                 self._keep_images(header, pixels)
             try:
                 rid, count, mode, params, cache_ok, stop_ids = self._validate(header, prompt)
+                prio = header.get('priority', 0)
+                if type(prio) is not int:
+                    raise ProtocolError('priority must be an integer')
                 images = self._find_images(header, prompt)
                 if rid in self.reqs or any(s['rid'] == rid for s in self.swapped):
                     raise ProtocolError(f'request {rid} is already running')
@@ -632,7 +675,7 @@ class BatchDriver(Driver):
             if self.paged_kv is not None:
                 self._flush_before_prefill()
             seq = Sequence()
-            req = self._request(rid, list(prompt), count, mode, params, stop_ids, seq, images)
+            req = self._request(rid, list(prompt), count, mode, params, stop_ids, seq, images, prio)
             req.cache_ok = cache_ok
             req.others = [t for text in header.get('others', ()) for t in (*text, Copies.BETWEEN)]
             cached, reason = 0, 'batch'
@@ -683,8 +726,17 @@ class BatchDriver(Driver):
             self._req_meta[rid] = (cached, reason, 0, 0)
             self.emit1('start', id=rid, cached=cached, prompt=len(prompt), reason=reason)
 
-    def _request(self, rid, prompt, count, mode, params, stop_ids, seq, images):
-        return Request(rid, prompt, count, mode, params, stop_ids, seq, self.rank, images)
+    def _request(self, rid, prompt, count, mode, params, stop_ids, seq, images, priority=0):
+        return Request(rid, prompt, count, mode, params, stop_ids, seq, self.rank, images, priority)
+
+    def apply_preempts(self, rids):
+        """Suspend these requests, as rank 1 decided: both ranks do the same, after their last outputs are
+        committed and before the admits that counted on their slots. One whose last output finished it is
+        already gone; its slot is free anyway."""
+        for rid in rids:
+            req = self.reqs.get(rid)
+            if req is not None:
+                self._preempt(req)
 
     def apply_outs(self, outs):
         finished = []
@@ -969,10 +1021,13 @@ class BatchDriver(Driver):
                                  admit_seq=req.admit_seq, swapped_at=self.ticks, hw=hw))
         self.preemptions += 1
 
-    def _resume_oldest(self):
+    def _resume_next(self):
         if not self.swapped or len(self.reqs) >= self.max_batch:
             return
         item = self.swapped[0]
+        if self.priority_scheduling:
+            # The highest priority resumes first; within a tier the oldest.
+            item = max(self.swapped, key=lambda s: (s['req'].priority, -s['admit_seq']))
         need = item['needed_pages']
         target = need + int(bool(self.reqs))
         if self._available_pages() < target:
@@ -998,7 +1053,7 @@ class BatchDriver(Driver):
             seq.tokens = list(item['tokens'])
             self._slot_hw[sl] = item['hw']
         self.model.sync_page_table()
-        self.swapped.popleft()
+        self.swapped.remove(item)
         self.reqs[req.rid] = req
         self.resumes += 1
 
@@ -1035,7 +1090,11 @@ class BatchDriver(Driver):
                 victim = max((r for r in demand if extra[r]), key=lambda r: r.admit_seq)
                 self._capacity_error(victim, demand[victim])
             else:
-                victim = max(victims, key=lambda r: (r.admit_seq, -r.live.fed, r.rid))
+                if self.priority_scheduling:
+                    # Page pressure suspends the lowest priority first, then the newest.
+                    victim = min(victims, key=lambda r: (r.priority, -r.admit_seq, r.rid))
+                else:
+                    victim = max(victims, key=lambda r: (r.admit_seq, -r.live.fed, r.rid))
                 self._preempt(victim)
             need -= extra.pop(victim, 0)
             demand.pop(victim, None)
@@ -1691,7 +1750,7 @@ class BatchDriver(Driver):
         if self.paged_kv is not None:
             if any(r.pending is not None for r in self.reqs.values()):
                 raise ProtocolError('apply sampled outputs before scheduling a paged tick')
-            self._resume_oldest()
+            self._resume_next()
         lives = [r.live for r in self.reqs.values()]
         if self.radix_tree is not None:
             lives = self._radix_ready(lives)

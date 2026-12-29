@@ -25,6 +25,9 @@ off the cards):
   --batch N             requests at a time (default 1). Several requests, and any number with --kv-pool, are served by
                         ``batch_driver.BatchDriver`` with the plan cache ``batch_plans.BatchPlanCache``. With --toy the
                         multi-slot toy engine, which takes images with --kv-pool and --chunked-prefill
+  --priority-scheduling   honor the priority of a request (the X-RapidTT-Priority header or the body field):
+                        higher priority prefills first, and suspends lower-priority requests when the batch is
+                        full. Off by default: requests run in arrival order
 """
 from __future__ import annotations
 
@@ -62,6 +65,7 @@ def _options(argv):
     p.add_argument('--toy-delay', type=float, default=0.0)
     p.add_argument('--toy-no-eos', action='store_true')
     p.add_argument('--batch', type=int, default=1)
+    p.add_argument('--priority-scheduling', action='store_true')
     p.add_argument('--chunked-prefill', action=argparse.BooleanOptionalAction, default=False)
     p.add_argument('--radix-cache', action=argparse.BooleanOptionalAction, default=None)
     p.add_argument('--radix-snapshot-gb', type=float, default=4.0)
@@ -270,7 +274,7 @@ def _serve(build, reading, on_nn, ours, engine, td):
                     from . import host_sampler
                     host_sampler.library()          # a library for another model must not wait for the first sampled request
             BatchDriver(model, link, control=BatchControl(ours.control if head else None), max_batch=ours.batch, radix_cache=ours.radix_cache,
-                        radix_snapshot_gb=ours.radix_snapshot_gb, **options).serve_forever()
+                        radix_snapshot_gb=ours.radix_snapshot_gb, priority_scheduling=ours.priority_scheduling, **options).serve_forever()
 
 
 def main(argv=None, *, process=True):

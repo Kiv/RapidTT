@@ -17,7 +17,7 @@ import json
 from dataclasses import replace
 
 from .chat_format import ImagePart
-from .server_protocol import APIError, bad, common, rid, usage
+from .server_protocol import APIError, bad, rid, usage
 
 STOP_REASON = {'length': 'max_tokens', 'tool_calls': 'tool_use', 'stop': 'end_turn'}
 
@@ -164,7 +164,7 @@ class AnthropicRun:
         if not isinstance(body.get('max_tokens'), int) or body['max_tokens'] < 1:
             raise bad('max_tokens is required and must be a positive integer', 'max_tokens')
         chat = to_chat(body)
-        c = common(chat, app.served[0], app.sampling)
+        c = app._common(req, chat)
         model = app._model(body.get('model'))
         tools = app._tools(chat.get('tools'))
         choice = norm_choice(chat, tools)

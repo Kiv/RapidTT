@@ -64,7 +64,7 @@ def copy_boundary(model, source, target, n):
 
 
 class Rank:
-    def __init__(self, rank, sock, toy, max_batch, fifo, offload):
+    def __init__(self, rank, sock, toy, max_batch, fifo, offload, priority_scheduling=False):
         self.model = ToyMultiExecutor.create(Link(rank, sock.makefile('rb'), sock.makefile('wb')), **toy)
         self.link = self.model.link
         r, w = os.pipe()
@@ -77,7 +77,7 @@ class Rank:
             self.prefill, copies = ToyPrefill(self.model), ToyCopies(self.model)
             more = dict(chunked_prefill=self.prefill, kv_offload=HostKVPool(offload, min_tokens=64, backend=copies) if offload else None)
         self.driver = BatchDriver(self.model, self.link, max_batch=max_batch, requests=self.requests,
-                                  control=self.control, out=self.sink, **more)
+                                  control=self.control, out=self.sink, priority_scheduling=priority_scheduling, **more)
         if more:
             self.driver.radix_stager = copies
         self.error = None
@@ -92,13 +92,14 @@ class Rank:
 
 class BatchRanks:
     """offload: bytes of host memory for the KV of idle and suspended requests. The rest is for the toy."""
-    def __init__(self, max_batch=8, offload=0, **toy):
+    def __init__(self, max_batch=8, offload=0, priority_scheduling=False, **toy):
         self.tmp = tempfile.mkdtemp(prefix='rapidtt-batch-')
         self.fifo = os.path.join(self.tmp, 'control.fifo')
         os.mkfifo(self.fifo, 0o600)
         a, b = socket.socketpair()
         self.socks = (a, b)
-        self.r = [Rank(0, a, toy, max_batch, None, offload), Rank(1, b, toy, max_batch, self.fifo, offload)]
+        self.r = [Rank(0, a, toy, max_batch, None, offload, priority_scheduling),
+                  Rank(1, b, toy, max_batch, self.fifo, offload, priority_scheduling)]
         self.control = os.open(self.fifo, os.O_WRONLY)
         self.lock, self.barrier = threading.Lock(), threading.Lock()
         self.ops, self.again, self.over = 0, 0, False   # what went to the barrier, and how much of it _go_on() has sent

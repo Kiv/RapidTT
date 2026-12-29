@@ -104,7 +104,8 @@ SERVE_ENGINE = ('--dspark', '--batch=8', '--dspark-multi', '--warmup=auto')
 SERVE_ENGINE_OPTION = re.compile(
     r'--(?:batch|slot-context|kv-slots|kv-offload-min-tokens)=\d+'
     r'|--kv-pool=\d+(?:\.\d+)?[kKmM]?|--(?:kv-offload|radix-snapshot)-gb=\d+(?:\.\d+)?'
-    r'|--(?:no-)?(?:dspark-multi|radix-cache|chunked-prefill)|--no-images|--warmup=(?:auto|off)')
+    r'|--(?:no-)?(?:dspark-multi|radix-cache|chunked-prefill)|--no-images|--warmup=(?:auto|off)'
+    r'|--priority-scheduling')
 SERVE_START_TIMEOUT = 3600
 SERVE_STOP_TIMEOUT = 300
 SERVE_FRONTEND = r"""

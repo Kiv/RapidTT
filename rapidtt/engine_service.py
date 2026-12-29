@@ -44,7 +44,9 @@ class EngineRequest:
 
     def header(self):
         return {'op': 'generate', 'id': self.id, 'max_tokens': int(self.max_tokens), 'mode': self.mode,
-                'sampling': self.params.to_wire(), 'cache': bool(self.cache), **({'others': list(self.others)} if self.others else {})}
+                'sampling': self.params.to_wire(), 'cache': bool(self.cache),
+                **({'others': list(self.others)} if self.others else {}),
+                **({'priority': int(self.priority)} if self.priority else {})}
 
 
 class ImageStore:

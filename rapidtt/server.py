@@ -919,9 +919,24 @@ class App:
         cfg = self.guard or GuardConfig(budgets={})
         return lambda: cfg.for_request(thinking=prompt.thinking, effort=effort, budget=budget)
 
+    def _common(self, req, body, **kw):
+        """common() plus the X-RapidTT-Priority header, which overrides the body's priority field.
+        With the engine's priority scheduling on, a request that sets neither is background (0)."""
+        c = common(body, self.served[0], self.sampling, **kw)
+        raw = req.headers.get('x-rapidtt-priority')
+        if raw is None:
+            return c
+        try:
+            c.priority = int(raw)
+        except ValueError:
+            raise bad('X-RapidTT-Priority must be an integer') from None
+        if not -(1 << 31) <= c.priority < (1 << 31):
+            raise bad('X-RapidTT-Priority is outside the int32 range')
+        return c
+
     async def chat(self, req):
         body = merge_extra_body(req.json())
-        c = common(body, self.served[0], self.sampling)
+        c = self._common(req, body)
         model = self._model(body.get('model'))
         tools = self._tools(legacy_functions(body))
         choice = tool_choice(body, tools)
@@ -1147,7 +1162,7 @@ class App:
         body = merge_extra_body(req.json())
         if body.get('suffix'):
             raise bad('suffix (fill-in-the-middle) is not supported by this model', 'suffix')
-        c = common(body, self.served[0], self.sampling, legacy_logprobs=True, default_max=16)
+        c = self._common(req, body, legacy_logprobs=True, default_max=16)
         model = self._model(body.get('model'))
         echo = bool(body.get('echo'))
         if echo and c.params.logprobs:
