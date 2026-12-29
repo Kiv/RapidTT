@@ -243,7 +243,7 @@ class Options(unittest.TestCase):
         """What the model reasons all the same is not shown."""
         for name, plain, tooled, reply in (
                 ('glimmer', f'{H} to=user{M}', H, f' to=self{M}hidden{E}{H} to=user{M}Hi'),
-                ('qwen4', '<think></think>', '<think></think>', 'Hi'), ('mistral5', '[/INST]', '[/INST]', '[THINK]hidden[/THINK]Hi')):
+                ('qwen4', '<think></think>', '<think></think>', 'Hi'), ('mistral5', '[THINK][/THINK]', '[THINK][/THINK]', '[THINK]hidden[/THINK]Hi')):
             tok = tokenizer(name)
             for off in (dict(reasoning_effort='none'), dict(template_kwargs={'enable_thinking': False}), dict(default_thinking_mode='chat')):
                 text, prompt = self.text(name, **off)

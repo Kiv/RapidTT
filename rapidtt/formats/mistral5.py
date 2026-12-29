@@ -9,8 +9,9 @@ Every part of a conversation stands between control tokens. Tools and settings c
     [TOOL_RESULTS]TEXT[/TOOL_RESULTS]
 
 without the line ends. The prompt is what mistral_common makes of the same request, and nothing marks the turn of the assistant:
-the model starts with [THINK], or answers at once. There is no setting for no reasoning. A client that wants none gets the lowest
-effort, and does not see what the model reasons.
+the model starts with [THINK], or answers at once. There is no native setting for no reasoning: when a client turns thinking off
+(reasoning_effort="none", enable_thinking=false, or chat default), RapidTT sets the lowest effort and prefills an empty
+[THINK][/THINK] block so the model answers directly, while still hiding any reasoning block it writes.
 """
 from __future__ import annotations
 
@@ -132,6 +133,8 @@ class Tokenizer(tokens.MarkedTokenizer):
                     raise EncodingError('a message with tool calls is complete and cannot be extended')
                 if last and [block['type'] for block in content] == ['text']:
                     content = [{'type': 'text', 'text': content[0]['text'].rstrip(' ')}]
+                if not thinking and not any(block['type'] == 'reasoning' for block in content):
+                    pieces += [THINK, THINK_END]
                 for block in content:
                     pieces += [THINK, block['text'], THINK_END] if block['type'] == 'reasoning' else [block['text']]
                 for call in m['tool_calls']:
@@ -154,13 +157,17 @@ class Tokenizer(tokens.MarkedTokenizer):
             pieces.append(closed)
 
         opening, forced = [], None
-        if tools and tool_choice not in (None, 'auto') and not extend:
-            name = tool_choice['name'] if isinstance(tool_choice, dict) else tools[0]['function']['name'] if len(tools) == 1 else None
-            call = [CALL, name, ARGS] if name else [CALL]
-            forced = self.marked(call), self._encode_pieces(call)
-            opening = [THINK] if thinking else []                       # else the model could answer without, and the call never comes
+        if not extend:
+            if not thinking:
+                opening = [THINK, THINK_END]
+            if tools and tool_choice not in (None, 'auto'):
+                name = tool_choice['name'] if isinstance(tool_choice, dict) else tools[0]['function']['name'] if len(tools) == 1 else None
+                call = [CALL, name, ARGS] if name else [CALL]
+                forced = self.marked(call), self._encode_pieces(call)
+                if thinking:
+                    opening = [THINK]                                   # else the model could answer without, and the call never comes
         ids, memo_tokens = self.encode_pieces(pieces+opening, replies, use_memo)
-        state = 'reasoning' if opening else 'content'
+        state = 'reasoning' if opening == [THINK] else 'content'
         return ChatPrompt(ids, lambda: ChatParser(reasoning=thinking, tools=tools, state=state), thinking, tools, forced, memo_tokens,
                           tuple(images), opening=tuple(opening))
 
