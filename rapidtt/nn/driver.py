@@ -32,7 +32,7 @@ TURN = 2                            # The next turn of a conversation has anothe
 MEMORY = .95                        # what a sequence remembers after a step of how its drafts have done before
 PAUSE = 32                          # steps without drafts until a sequence tries again
 LONG = 512                          # tokens of a prompt from which on a copy at its end is worth it
-HEADS = 16                          # prompts whose beginnings are remembered
+HEADS = 64                          # prompts whose beginnings are remembered
 LESS = 4                            # a prompt goes before another one that has so many times more rows left, or more
 QUIET = 16                          # tokens with the number 0 in a row, until somebody looks whether the logits are numbers
 SLOW = .2                           # s without a token for somebody whose answer is under way: if it is longer than ever, the log says why
@@ -147,21 +147,21 @@ class Driver(BatchDriver):
         control = self.control
         return bool(self.teardown.stop_requested or isinstance(control, BatchControl) and (control.news() or control.asked())
                     or any(rid in control.stopped for rid in (*self.reqs, *(s['rid'] for s in self.swapped)))
-                    or self.backlog and not self.swapped and len(self.reqs) < self.max_batch)
+                    or self.backlog and (self.priority_scheduling or not self.swapped and len(self.reqs) < self.max_batch))
 
     def decide(self):
         """Nothing new, if the last step has said so. Without a step since then the ranks ask each other."""
         told, self.model.told = self.model.told, True
         if not told and (self.reqs or self.swapped):
-            return 0, [], [], []
+            return 0, [], [], [], []
         return super().decide()
 
-    def _request(self, rid, prompt, count, mode, params, stop_ids, seq, images):
+    def _request(self, rid, prompt, count, mode, params, stop_ids, seq, images, priority=0):
         if params.seed is None:
             params.seed = int.from_bytes(hashlib.sha256(f'{rid}/{self._admit_seq}'.encode()).digest()[:8], 'little')
         # All that end it, the token at the end of a turn too: nothing is drafted behind them.
         right, wrong = (4*n/sum(self.drafted) for n in self.drafted)
-        return Asked(rid, prompt, count, mode, params, stop_ids if params.ignore_eos else stop_ids | {EOS}, seq, HEAD, images,
+        return Asked(rid, prompt, count, mode, params, stop_ids if params.ignore_eos else stop_ids | {EOS}, seq, HEAD, images, priority,
                      parted=self._parted(prompt), right=right, wrong=wrong)
 
     def admit(self, admits):
@@ -644,11 +644,11 @@ class Driver(BatchDriver):
 
     # ---- what a prompt leaves for others -------------------------------------------------------------------------------
     def _parted(self, prompt):
-        """Where, in its first page, two or more of the last prompts have gone another way: a chat begins with the same words for everybody."""
+        """Where, in its first page, one or more of the last prompts have gone another way: a chat begins with the same words for everybody."""
         head = np.array(prompt[:BLOCK_TOKENS])
         at = Counter(common_prefix(head, other)//PANEL*PANEL for other in self.heads)
         self.heads.append(head)
-        return [n for n, times in at.items() if times > 1 and self.cached_from <= n < BLOCK_TOKENS]
+        return [n for n, times in at.items() if times >= 1 and self.cached_from <= n < BLOCK_TOKENS]
 
     def _marks(self, req):
         """Positions where a copy of its slot will be of use: shortly before its end, for the next turn of the conversation; where other

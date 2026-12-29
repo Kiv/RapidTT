@@ -54,6 +54,16 @@ class HeaderTests(unittest.TestCase):
         self.assertEqual(EngineRequest(**base, priority=7).header()['priority'], 7)
         self.assertEqual(EngineRequest(**base, priority=-3).header()['priority'], -3)
 
+    def test_short_non_thinking_chat_gets_priority_boost(self):
+        short_chat = NS(thinking=False, ids=[1] * 3600)
+        long_chat = NS(thinking=False, ids=[1] * 5000)
+        short_think = NS(thinking=True, ids=[1] * 3600)
+        self.assertEqual(App._chat_priority(0, short_chat), 1)
+        self.assertEqual(App._chat_priority(10, short_chat), 11)
+        self.assertEqual(App._chat_priority((1 << 31) - 1, short_chat), (1 << 31) - 1)
+        self.assertEqual(App._chat_priority(10, long_chat), 10)
+        self.assertEqual(App._chat_priority(10, short_think), 10)
+
 
 class WaitingOrderTests(unittest.TestCase):
     """End to end over TCP: a high-priority request that arrives later runs before a waiting low-priority one.

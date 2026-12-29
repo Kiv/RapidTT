@@ -934,6 +934,14 @@ class App:
             raise bad('X-RapidTT-Priority is outside the int32 range')
         return c
 
+    @staticmethod
+    def _chat_priority(base_priority, prompt):
+        """Short non-thinking chat calls (e.g. approval classifiers, title helpers) get +1 so they
+        jump ahead of long thinking turns within the same session priority tier."""
+        if not prompt.thinking and len(prompt.ids) <= 4096:
+            return min(base_priority + 1, (1 << 31) - 1)
+        return base_priority
+
     async def chat(self, req):
         body = merge_extra_body(req.json())
         c = self._common(req, body)
@@ -951,12 +959,13 @@ class App:
         parallel = body.get('parallel_tool_calls', True) is not False
         max_tokens = self._check_len(len(prompt.ids) + (0 if after_think else len(forced_ids)), c.max_tokens)
         guard = self.guard_for(body, prompt)
+        priority = self._chat_priority(c.priority, prompt)
         runs = [ChoiceRun(self, prompt_ids=prompt.ids, params=self._seeded(c.params, i), max_tokens=max_tokens,
                           stop=c.stop,
                           include_stop=c.include_stop, skip_special=c.skip_special, cache=c.cache,
                           parser=prompt.parser(), opening=prompt.opening, forced_text=forced_text,
                           forced_ids=forced_ids, forced_after_think=after_think, parallel=parallel,
-                          priority=c.priority, guard=guard(), images=prompt.images, others=prompt.others, text_s=text_s)
+                          priority=priority, guard=guard(), images=prompt.images, others=prompt.others, text_s=text_s)
                 for i in range(c.n)]
         cid = rid('chatcmpl-')
         created = now()
